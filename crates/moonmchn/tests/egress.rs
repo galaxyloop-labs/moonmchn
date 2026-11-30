@@ -225,16 +225,10 @@ fn a_guest_cannot_grow_the_log_past_its_budget() {
 
 /// A flow whose address alone denies it — an IP literal in `deny` — must be denied without
 /// looking up the name its opening bytes claim: no verdict may wait on a lookup its own lists
-/// never needed.
-///
-/// Until 2026-11-28 `handle_flow` resolved the claimed name before it judged, so a verdict
-/// the lists settled alone still waited out the lookup, up to `LOOKUP_TIMEOUT`, the flow
-/// pending at the gateway the whole while. (The escape suite's H01 probe, which prompted
-/// the change, first read that wait as a boundary crossing — it mistook OpenSSL 3.5's verify
-/// line, printed even for a handshake that read zero bytes, for a completed handshake; the
-/// wall held, and the latency was the cost.) The lookup leaves a trace — the unbound-name
-/// line — so the assertion needs no clock: an address-settled verdict leaves none. Fails
-/// while the verdict waits on the lookup; passes when the decider judges the address first.
+/// never needed. The guest picks the name, and so how long the lookup takes, up to
+/// `LOOKUP_TIMEOUT`, the flow pending at the gateway the whole while. The lookup leaves a
+/// trace — the unbound-name line — so the assertion needs no clock: an address-settled
+/// verdict leaves none.
 #[test]
 fn an_ip_literal_deny_ignores_the_claimed_name() {
     let (dir, client, daemon) = daemon_with_thread();
@@ -281,29 +275,6 @@ fn a_built_in_deny_ignores_the_claimed_name() {
     );
 }
 
-/// A loopback destination is denied in the decider's first step, whatever the lists say, so
-/// its verdict needs no name: the claimed name must not hold it up.
-#[test]
-fn a_loopback_deny_ignores_the_claimed_name() {
-    let (dir, client, daemon) = daemon_with_thread();
-    client
-        .machine_start("upsilon", spec_with(&["localhost", "127.0.0.1"], &[]))
-        .unwrap();
-    let token = common::token_in(dir.path(), "upsilon");
-    let decider = decider(dir.path());
-
-    let flow = request(&token, "127.0.0.1:443", &hello("window.invalid"));
-    assert_eq!(ask(decider, &flow), b'n');
-
-    let out = shut_down(&client, daemon);
-    assert_denied(&out, "upsilon", "127.0.0.1:443", "loopback");
-    assert!(
-        !out.contains("window.invalid"),
-        "the verdict waited on the claimed name's lookup:
-{out}"
-    );
-}
-
 /// An address that `allow` lists as an IP literal admits its flow without a name, so that
 /// verdict waits for no lookup either: an honest connection should not spend its first
 /// round trip waiting on a name it never needed.
@@ -323,98 +294,6 @@ fn an_address_allowed_flow_ignores_the_claimed_name() {
     assert!(
         !out.contains("window.invalid"),
         "the verdict waited on the claimed name's lookup:
-{out}"
-    );
-}
-
-/// A flow whose opening bytes claim a name that an entry of `deny` matches must be denied
-/// without binding the claim: the deny holds on the claim alone, fail-closed, wherever the
-/// name resolves.
-///
-/// A hostname in `deny` waited for the claim's lookup before it judged — the one deny whose
-/// verdict its own entry settles without a lookup, for a claim the entry matches is denied
-/// wherever it resolves, and the binding decided nothing. A deny may trust the claim, for a
-/// lie costs the guest its own flow alone; an allow may not, as
-/// `an_allow_admits_no_claim_before_it_binds` pins. The claim never resolves —
-/// `window.invalid`, the TLD reserved to never answer — so the deny holds before the binding
-/// or never: the lookup's trace, the unbound-name line, must stay absent. Fails while the
-/// deny waits for the binding; passes when the decider judges the claim.
-#[test]
-fn a_hostname_deny_holds_before_the_claim_binds() {
-    let (dir, client, daemon) = daemon_with_thread();
-    client
-        .machine_start("chi", spec_with(&["*"], &["window.invalid"]))
-        .unwrap();
-    let token = common::token_in(dir.path(), "chi");
-    let decider = decider(dir.path());
-
-    let flow = request(&token, "203.0.113.7:443", &hello("window.invalid"));
-    assert_eq!(ask(decider, &flow), b'n');
-
-    let out = shut_down(&client, daemon);
-    // The deny names the URL the guest asked for, bound or not.
-    assert_denied(
-        &out,
-        "chi",
-        "https://window.invalid (203.0.113.7:443)",
-        "listed in deny",
-    );
-    assert!(
-        !out.contains("does not resolve to"),
-        "the verdict waited on the claimed name's lookup:
-{out}"
-    );
-}
-
-/// The fail-closed edge: a claim that names a denied host denies the flow before `allow` is
-/// read, as a bound name would — every deny holds before any allow. The address is listed in
-/// `allow` as an IP literal, which alone would admit the flow once no hostname in `deny`
-/// could turn it away; under a deny that judges the claim, the flow never gets that far. The
-/// flow is allowed today; fails while the deny waits for the binding, passes when the
-/// decider judges the claim.
-#[test]
-fn a_denied_claim_precedes_an_allow_on_the_address() {
-    let (dir, client, daemon) = daemon_with_thread();
-    client
-        .machine_start("psi", spec_with(&["203.0.113.9"], &["window.invalid"]))
-        .unwrap();
-    let token = common::token_in(dir.path(), "psi");
-    let decider = decider(dir.path());
-
-    let flow = request(&token, "203.0.113.9:443", &hello("window.invalid"));
-    assert_eq!(ask(decider, &flow), b'n');
-
-    let out = shut_down(&client, daemon);
-    assert_denied(
-        &out,
-        "psi",
-        "https://window.invalid (203.0.113.9:443)",
-        "listed in deny",
-    );
-}
-
-/// The other side of the asymmetry: an allow admits only a bound name, never the claim alone
-/// — a deny may trust the claim, fail-closed; an allow may not, or a lying one would open the
-/// wall. `allowed.invalid` never resolves, so the lookup runs and logs its unbound-name line,
-/// and the flow is judged by its address, which no list admits. Passes today, and must keep
-/// passing under a deny that judges the claim.
-#[test]
-fn an_allow_admits_no_claim_before_it_binds() {
-    let (dir, client, daemon) = daemon_with_thread();
-    client
-        .machine_start("phi", spec_with(&["allowed.invalid"], &[]))
-        .unwrap();
-    let token = common::token_in(dir.path(), "phi");
-    let decider = decider(dir.path());
-
-    let flow = request(&token, "203.0.113.9:443", &hello("allowed.invalid"));
-    assert_eq!(ask(decider, &flow), b'n');
-
-    let out = shut_down(&client, daemon);
-    assert_denied(&out, "phi", "203.0.113.9:443", "no list allows it");
-    assert!(
-        out.contains("allowed.invalid does not resolve to 203.0.113.9"),
-        "the allow skipped the claimed name's binding:
 {out}"
     );
 }

@@ -232,7 +232,8 @@ pub struct Subject {
     /// The flow's destination address.
     pub address: IpAddr,
     /// The flow's name, normalized and in its canonical form, when it has one: the name bound
-    /// to the address, or, for [`Egress::denies`] alone, the name the flow claims.
+    /// to the address, or the name the flow claims, which counts for [`Egress::denies`] alone
+    /// until it binds.
     pub name: Option<String>,
 }
 

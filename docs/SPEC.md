@@ -550,11 +550,12 @@ and at most 32 run at once, for every machine together: a claim past either is j
 without its name.
 
 The guest picks the name, and with it how long the lookup takes. So the decider judges
-the destination first, then the claim against `deny`, and looks a claim up only for a
-verdict neither settles. A flow is judged at once, without a name, when step 1 below
-denies its destination, when a built-in deny covers it or an IP literal in `deny` equals
-it, or when an IP literal in `allow` equals it while `deny` holds no hostname. A claim
-that a hostname in `deny` matches is denied at once, under its name.
+the destination first, then the claim against `deny`, and looks a claim up only when the
+claim alone would allow the flow. A flow is denied at once, without a name, when step 1
+below denies its destination, or when a built-in deny covers it or an IP literal in
+`deny` equals it. A claim that a hostname in `deny` matches is denied at once, under
+its name, and so is one that no entry of `allow` admits. A flow that an IP literal in
+`allow` admits, or a bare `*` while `deny` holds no hostname, is allowed at once.
 
 A flow has two subjects: its destination address, always, and its name, when the name
 counts. The address counts in its canonical form, so `::ffff:127.0.0.1` is `127.0.0.1`.
@@ -618,7 +619,7 @@ within the limits below:
 
 | Line | When |
 |---|---|
-| `egress: denied a to https://httpbin.org (16.58.42.220:443): no list allows it` | a denied flow whose name counts |
+| `egress: denied a to https://httpbin.org (16.58.42.220:443): no list allows it` | a flow denied under the name it claims |
 | `egress: denied a to 104.20.23.154:80: no name to check against deny` | a denied flow without a name |
 | `egress: api.github.com does not resolve to 192.0.2.1` | a claimed name dropped, before the flow is judged without it |
 | `egress: denied 127.0.0.1:51941: bad preamble, short read` | a request the decider cannot read, once per peer address |
@@ -631,8 +632,9 @@ within the limits below:
 
 - A deny's reason is one of `loopback`, `guest link`, `host address`, `built-in deny`,
   `listed in deny`, `no name to check against deny` and `no list allows it`.
-- A flow whose name counts is named by the URL the guest asked for, `https://<name>`,
-  whose path travels encrypted, then by its address.
+- A flow denied under the name it claims is named by the URL the guest asked for,
+  `https://<name>`, whose path travels encrypted, then by its address. No lookup
+  checked the name, so it may resolve elsewhere.
 - A dropped name may also read `did not resolve within 5 s`, or
   `was not looked up: too many lookups running`.
 - A bad preamble reads `short read`, `wrong magic`, `unknown address family <n>`,
