@@ -294,10 +294,8 @@ pub(super) async fn serve<G: Gateway>(state: Arc<State>, log: broadcast::Sender<
 
 /// Answers one flow on `stream`, a connection from the gateway at `peer`: reads its request as
 /// the gateway `G` speaks it, within `READ_TIMEOUT`, finds the machine by the token in
-/// `state`, judges the flow by the machine's lists, and writes `G::ALLOW` or `G::DENY`. The
-/// destination is judged first, as `judge_address` has it, then the name the opening bytes
-/// claim against `deny`, and the claim is bound, under the cap of `lookups`, only when it alone
-/// would allow the flow.
+/// `state`, judges the flow by the machine's lists, as `judge_flow` has it, under the cap of
+/// `lookups`, and writes `G::ALLOW` or `G::DENY`.
 ///
 /// Every deny is logged through `log`, and so is a claimed name that binds no name; an allowed
 /// flow leaves no line. The lines, each after `egress: `:
@@ -338,13 +336,8 @@ async fn handle_flow<G: Gateway, S: AsyncRead + AsyncWrite + Unpin>(
         Err(error) => {
             // A gateway connects from a new port for every flow, so the peer counts by its
             // address alone.
-            if logged
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(peer.ip())
-            {
-                drop(log.send(format!("egress: denied {peer}: bad preamble, {error}")));
-            }
+            let line = format!("egress: denied {peer}: bad preamble, {error}");
+            send_once(&log, &logged, peer.ip(), line);
             drop(stream.write_all(&[G::DENY]).await);
             return;
         }
@@ -352,82 +345,147 @@ async fn handle_flow<G: Gateway, S: AsyncRead + AsyncWrite + Unpin>(
 
     let destination = flow.destination;
     let Some((machine, egress)) = state.lookup(&Token(flow.token)) else {
-        if logged
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(destination.ip())
-        {
-            drop(log.send(format!("egress: denied {destination}: unknown token")));
-        }
+        let line = format!("egress: denied {destination}: unknown token");
+        send_once(&log, &logged, destination.ip(), line);
         drop(stream.write_all(&[G::DENY]).await);
         return;
     };
 
-    let claimed = claimed_name(&flow.opening);
-    let claim = Subject {
-        address: destination.ip(),
-        name: claimed.as_deref().and_then(Subject::normalize_name),
-    };
-
-    // The guest picks the name, and so how long its lookup takes, up to `LOOKUP_TIMEOUT`: only
-    // a verdict the binding can change waits for it. One the destination settles goes without a
-    // name. A deny on the claim waits for none either: a lie there costs the guest its own flow
-    // alone, so `deny` takes the claim at its word, bound or not. An allow admits a bound name
-    // alone.
-    let (name, verdict) = if let Some(verdict) = judge_address::<G>(&egress, destination.ip()) {
-        (None, verdict)
-    } else if egress.denies(&claim) {
-        // Every deny on the address has missed already: a hostname in `deny` matches the claim.
-        (claim.name, Verdict::Deny(Reason::Listed))
-    } else {
-        let unnamed = Subject {
-            address: destination.ip(),
-            name: None,
-        };
-        let without_name = evaluate::<G>(&egress, &unnamed);
-        if evaluate::<G>(&egress, &claim) == without_name {
-            // Bound or not, the claim gets the verdict the flow gets without it: no answer of the
-            // lookup can change it, so none runs.
-            (claim.name, without_name)
-        } else {
-            let name = match claimed {
-                Some(claimed) => match bind_name(&claimed, destination, &lookups).await {
-                    Ok(name) => name,
-                    Err(unbound) => {
-                        let line = format!("egress: {claimed} {unbound}");
-                        send_within_budget(&log, &budgets, &machine, line);
-                        None
-                    }
-                },
-                None => None,
-            };
-            let subject = Subject {
-                address: destination.ip(),
-                name,
-            };
-            let verdict = evaluate::<G>(&egress, &subject);
-            (subject.name, verdict)
-        }
-    };
-
+    let (name, verdict) = judge_flow::<G>(&egress, &flow, &lookups, &log, &budgets, &machine).await;
     let reply = match verdict {
         Verdict::Allow => G::ALLOW,
         Verdict::Deny(reason) => {
-            // The name the flow was judged under, when it has one, leads the line, as the URL the
-            // guest asked for; the address follows it. Only a TLS hello names a flow, and the path
-            // travels encrypted.
-            // ponytail: every TLS flow counts as HTTPS, IMAPS and its like included; read the
-            // hello's ALPN once the logs show another protocol over TLS.
-            let target = match &name {
-                Some(name) => format!("{HTTPS_SCHEME}://{name} ({destination})"),
-                None => destination.to_string(),
-            };
-            let line = format!("egress: denied {machine} to {target}: {reason}");
+            let line = deny_line(&machine, name.as_deref(), destination, &reason);
             send_within_budget(&log, &budgets, &machine, line);
             G::DENY
         }
     };
     drop(stream.write_all(&[reply]).await);
+}
+
+/// Judges `flow` by `egress`, the lists of its machine: returns the name the flow is judged
+/// under, if any, and the verdict.
+///
+/// The flow is judged at once when it can be, as `judge_at_once` has it. Otherwise its claim
+/// alone would allow it, and an allow admits a bound name alone: the claim is bound, under the
+/// cap of `lookups`, as `bind_name` has it, and the flow is judged under the name it binds. A
+/// claim that binds no name is logged through `log`, within the budget of `machine` in
+/// `budgets`, and the flow is judged without a name.
+async fn judge_flow<G: Gateway>(
+    egress: &Egress,
+    flow: &Flow,
+    lookups: &Arc<Semaphore>,
+    log: &broadcast::Sender<String>,
+    budgets: &Mutex<HashMap<String, LineBudget>>,
+    machine: &str,
+) -> (Option<String>, Verdict) {
+    let destination = flow.destination;
+    let claimed = claimed_name(&flow.opening);
+
+    // The guest picks the name, and so how long its lookup takes, up to `LOOKUP_TIMEOUT`: only a
+    // verdict the binding can change waits for it.
+    if let Some(judged) = judge_at_once::<G>(egress, destination.ip(), claimed.as_deref()) {
+        return judged;
+    }
+
+    let name = match claimed {
+        Some(claimed) => match bind_name(&claimed, destination, lookups).await {
+            Ok(name) => name,
+            Err(unbound) => {
+                let line = format!("egress: {claimed} {unbound}");
+                send_within_budget(log, budgets, machine, line);
+                None
+            }
+        },
+        None => None,
+    };
+    let subject = Subject {
+        address: destination.ip(),
+        name,
+    };
+    let verdict = evaluate::<G>(egress, &subject);
+    (subject.name, verdict)
+}
+
+/// Judges a flow to `address` whose opening bytes claim `claimed`, by `egress`, without looking
+/// the claim up: returns the name the flow is judged under, if any, and the verdict, or `None`
+/// when the claim alone would allow the flow, so only its binding can settle the verdict. The
+/// claim is normalized first, as `Subject::normalize_name` has it. In order:
+///
+/// - a verdict the destination settles, as `judge_address` has it, goes without a name;
+/// - a claim that a hostname in `deny` matches is denied under its name, bound or not: a lie
+///   there costs the guest its own flow alone, so `deny` takes the claim at its word;
+/// - any other claim is judged under its name when the flow gets the same verdict without it.
+fn judge_at_once<G: Gateway>(
+    egress: &Egress,
+    address: IpAddr,
+    claimed: Option<&str>,
+) -> Option<(Option<String>, Verdict)> {
+    if let Some(verdict) = judge_address::<G>(egress, address) {
+        return Some((None, verdict));
+    }
+
+    let claim = Subject {
+        address,
+        name: claimed.and_then(Subject::normalize_name),
+    };
+    if egress.denies(&claim) {
+        // Every deny on the address has missed already: a hostname in `deny` matches the claim.
+        return Some((claim.name, Verdict::Deny(Reason::Listed)));
+    }
+
+    let unnamed = Subject {
+        address,
+        name: None,
+    };
+    let without_name = evaluate::<G>(egress, &unnamed);
+    if evaluate::<G>(egress, &claim) == without_name {
+        // Bound or not, the claim gets the verdict the flow gets without it: no answer of the
+        // lookup can change it, so none runs.
+        return Some((claim.name, without_name));
+    }
+
+    None
+}
+
+/// Returns the line that logs the deny, for `reason`, of a flow of `machine` to `destination`:
+/// `egress: denied <machine> to <target>: <reason>`. The target is the URL the guest asked for,
+/// then the address, `https://<name> (<ip>:<port>)`, for a flow judged under `name`, and the
+/// address alone for one judged without a name.
+fn deny_line(
+    machine: &str,
+    name: Option<&str>,
+    destination: SocketAddr,
+    reason: &Reason,
+) -> String {
+    // Only a TLS hello names a flow, and the path travels encrypted.
+    // ponytail: every TLS flow counts as HTTPS, IMAPS and its like included; read the
+    // hello's ALPN once the logs show another protocol over TLS.
+    let target = match name {
+        Some(name) => format!("{HTTPS_SCHEME}://{name} ({destination})"),
+        None => destination.to_string(),
+    };
+    format!("egress: denied {machine} to {target}: {reason}")
+}
+
+/// Sends `line` through `log` when `logged` does not hold `address` yet, and adds it: a line that
+/// every flow from or to one address would repeat is logged once.
+///
+/// An error sending the line is dropped, as in `handle_flow`: a daemon past its teardown drains
+/// no more lines.
+fn send_once(
+    log: &broadcast::Sender<String>,
+    logged: &Mutex<HashSet<IpAddr>>,
+    address: IpAddr,
+    line: String,
+) {
+    let first = logged
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(address);
+    if first {
+        drop(log.send(line));
+    }
 }
 
 /// Sends `line` through `log` as the budget of `machine` in `budgets` allows it now: the line
@@ -594,7 +652,7 @@ async fn resolve(
 /// one, for the gateway too.
 ///
 /// The evaluation opens with `judge_address`, the part of these steps the destination settles
-/// alone, so a verdict `handle_flow` takes from it before binding a name is the one this
+/// alone, so a verdict `judge_at_once` takes from it before binding a name is the one this
 /// evaluation gives under any name.
 fn evaluate<G: Gateway>(egress: &Egress, subject: &Subject) -> Verdict {
     // Step 1, and what the address alone settles of step 2.
