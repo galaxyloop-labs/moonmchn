@@ -223,6 +223,81 @@ fn a_guest_cannot_grow_the_log_past_its_budget() {
     assert!(count < 100, "{count} lines deny theta's flows\n{out}");
 }
 
+/// A flow whose address alone denies it — an IP literal in `deny` — must be denied without
+/// looking up the name its opening bytes claim: no verdict may wait on a lookup its own lists
+/// never needed. The guest picks the name, and so how long the lookup takes, up to
+/// `LOOKUP_TIMEOUT`, the flow pending at the gateway the whole while. The lookup leaves a
+/// trace — the unbound-name line — so the assertion needs no clock: an address-settled
+/// verdict leaves none.
+#[test]
+fn an_ip_literal_deny_ignores_the_claimed_name() {
+    let (dir, client, daemon) = daemon_with_thread();
+    client
+        .machine_start("omega", spec_with(&["*"], &["203.0.113.7"]))
+        .unwrap();
+    let token = common::token_in(dir.path(), "omega");
+    let decider = decider(dir.path());
+
+    let flow = request(&token, "203.0.113.7:443", &hello("window.invalid"));
+    assert_eq!(ask(decider, &flow), b'n');
+
+    let out = shut_down(&client, daemon);
+    assert_denied(&out, "omega", "203.0.113.7:443", "listed in deny");
+    assert!(
+        !out.contains("window.invalid"),
+        "the verdict waited on the claimed name's lookup:
+{out}"
+    );
+}
+
+/// The built-in deny — the cloud metadata address among them — holds under every list, so its
+/// verdict depends on the address alone and must never wait for the claimed name. A slow or
+/// hostile name in the SNI would otherwise hold the verdict open for `LOOKUP_TIMEOUT`, the
+/// flow pending at the gateway the whole while.
+#[test]
+fn a_built_in_deny_ignores_the_claimed_name() {
+    let (dir, client, daemon) = daemon_with_thread();
+    client
+        .machine_start("sigma", spec_with(&["*"], &[]))
+        .unwrap();
+    let token = common::token_in(dir.path(), "sigma");
+    let decider = decider(dir.path());
+
+    let flow = request(&token, "169.254.169.254:80", &hello("window.invalid"));
+    assert_eq!(ask(decider, &flow), b'n');
+
+    let out = shut_down(&client, daemon);
+    assert_denied(&out, "sigma", "169.254.169.254:80", "built-in deny");
+    assert!(
+        !out.contains("window.invalid"),
+        "the verdict waited on the claimed name's lookup:
+{out}"
+    );
+}
+
+/// An address that `allow` lists as an IP literal admits its flow without a name, so that
+/// verdict waits for no lookup either: an honest connection should not spend its first
+/// round trip waiting on a name it never needed.
+#[test]
+fn an_address_allowed_flow_ignores_the_claimed_name() {
+    let (dir, client, daemon) = daemon_with_thread();
+    client
+        .machine_start("tau", spec_with(&["203.0.113.9"], &[]))
+        .unwrap();
+    let token = common::token_in(dir.path(), "tau");
+    let decider = decider(dir.path());
+
+    let flow = request(&token, "203.0.113.9:443", &hello("window.invalid"));
+    assert_eq!(ask(decider, &flow), b'y');
+
+    let out = shut_down(&client, daemon);
+    assert!(
+        !out.contains("window.invalid"),
+        "the verdict waited on the claimed name's lookup:
+{out}"
+    );
+}
+
 /// The decider's address for the daemon in `dir`: the loopback, at the port in `egress/port`.
 fn decider(dir: &Path) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, common::egress_port(dir)))

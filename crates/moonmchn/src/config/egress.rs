@@ -225,13 +225,15 @@ impl fmt::Display for Pattern {
     }
 }
 
-/// What a flow is judged by: its destination address, always, and its bound name, when it has
-/// one. A claimed name is normalized, and an address claimed as a name is no name at all.
+/// What a flow is judged by: its destination address, always, and its name, when it has one.
+/// A claimed name is normalized, and an address claimed as a name is no name at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subject {
     /// The flow's destination address.
     pub address: IpAddr,
-    /// The flow's bound name, normalized and in its canonical form, when it has one.
+    /// The flow's name, normalized and in its canonical form, when it has one: the name bound
+    /// to the address, or the name the flow claims, which counts for [`Egress::denies`] alone
+    /// until it binds.
     pub name: Option<String>,
 }
 

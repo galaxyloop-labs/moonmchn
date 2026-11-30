@@ -542,10 +542,20 @@ connection can carry many requests, each naming its own host in its `Host` heade
 no request's host can stand for the connection.
 
 The guest writes the claim, and the gateway dials the address whatever the claim says.
-So a claimed name counts only when the host's own resolver maps it to the dialed
-address; one that resolves elsewhere, or not at all, leaves the flow without a name, and
-a name written as an IP address never counts. A lookup gets 5 seconds, and at most 32
-run at once, for every machine together: a claim past either is judged without its name.
+So a claimed name counts for `allow` only when the host's own resolver maps it to the
+dialed address; one that resolves elsewhere, or not at all, leaves the flow without a
+name. `deny` takes the claim at its word, bound or not: a lie there costs the guest its
+own flow alone. A name written as an IP address never counts. A lookup gets 5 seconds,
+and at most 32 run at once, for every machine together: a claim past either is judged
+without its name.
+
+The guest picks the name, and with it how long the lookup takes. So the decider judges
+the destination first, then the claim against `deny`, and looks a claim up only when the
+claim alone would allow the flow. A flow is denied at once, without a name, when step 1
+below denies its destination, or when a built-in deny covers it or an IP literal in
+`deny` equals it. A claim that a hostname in `deny` matches is denied at once, under
+its name, and so is one that no entry of `allow` admits. A flow that an IP literal in
+`allow` admits, or a bare `*` while `deny` holds no hostname, is allowed at once.
 
 A flow has two subjects: its destination address, always, and its name, when the name
 counts. The address counts in its canonical form, so `::ffff:127.0.0.1` is `127.0.0.1`.
@@ -564,7 +574,8 @@ In order:
    flows.
 2. A built-in deny denies the flow: every link-local address, `169.254.0.0/16`, which
    holds the cloud metadata address `169.254.169.254`, and `fe80::/10`. So does a
-   `deny` entry equal to the address or matching the name.
+   `deny` entry equal to the address or matching the claimed name, whether it binds or
+   not.
 3. A flow with a name is allowed when an `allow` entry matches the name, or an IP
    literal in `allow` equals its address; a bare `*` matches every name.
 4. A flow without a name is allowed by an IP literal in `allow` equal to its address, or
@@ -608,7 +619,7 @@ within the limits below:
 
 | Line | When |
 |---|---|
-| `egress: denied a to https://httpbin.org (16.58.42.220:443): no list allows it` | a denied flow whose name counts |
+| `egress: denied a to https://httpbin.org (16.58.42.220:443): no list allows it` | a flow denied under the name it claims |
 | `egress: denied a to 104.20.23.154:80: no name to check against deny` | a denied flow without a name |
 | `egress: api.github.com does not resolve to 192.0.2.1` | a claimed name dropped, before the flow is judged without it |
 | `egress: denied 127.0.0.1:51941: bad preamble, short read` | a request the decider cannot read, once per peer address |
@@ -621,8 +632,9 @@ within the limits below:
 
 - A deny's reason is one of `loopback`, `guest link`, `host address`, `built-in deny`,
   `listed in deny`, `no name to check against deny` and `no list allows it`.
-- A flow whose name counts is named by the URL the guest asked for, `https://<name>`,
-  whose path travels encrypted, then by its address.
+- A flow denied under the name it claims is named by the URL the guest asked for,
+  `https://<name>`, whose path travels encrypted, then by its address. No lookup
+  checked the name, so it may resolve elsewhere.
 - A dropped name may also read `did not resolve within 5 s`, or
   `was not looked up: too many lookups running`.
 - A bad preamble reads `short read`, `wrong magic`, `unknown address family <n>`,
@@ -957,9 +969,9 @@ published outside this repository, for `linux/arm64` and `linux/amd64`, and name
 - A daemon killed outright leaves its machines running with every flow denied, until
   the next `daemon start` reloads their tokens. That daemon refuses to start while
   another process holds its port and a machine depends on it.
-- A claimed name that does not resolve to the dialed address is dropped, and the flow
-  is judged without a name: a guest whose resolver disagrees with the host's, through
-  its hosts file for example, loses its names.
+- `allow` drops a claimed name that does not resolve to the dialed address, and the
+  flow is judged without a name: a guest whose resolver disagrees with the host's,
+  through its hosts file for example, loses its names.
 - A claimed name counts whenever the host resolves it to the dialed address, so a
   guest reaches a denied server's address under a name of its own choosing: its own
   domain, or a wildcard DNS service such as nip.io. A hostname in `deny` stops a
