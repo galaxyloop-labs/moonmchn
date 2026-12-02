@@ -78,9 +78,22 @@ test-unit: ## Run unit tests only (libraries and binary)
 test-integration: ## Run integration tests only (crates/*/tests/)
 	$(CARGO) test --workspace --all-features --test '*'
 
+# The redteam suite boots a locally-built image with openssl and socat baked in, so its probes arm
+# themselves with no in-guest install (which fetches from github and is flaky). It is a Linux image;
+# on macOS Nix builds it through the configured Linux builder. The image is never published: images/
+# lib/naming.nix reserves `redteam` out of the set CI builds and publishes.
+REDTEAM_SYSTEM ?= $(shell uname -m | sed 's/^arm64$$/aarch64/; s/$$/-linux/')
+REDTEAM_RESULT = $(CURDIR)/images/result-redteam
+REDTEAM_IMAGE = $(CURDIR)/images/redteam.tar.gz
+
 .PHONY: redteam
-redteam: ## Run the guest-side red-team suite on live machines (ARGS, e.g. ARGS="--phases open")
-	sh redteam/run.sh $(ARGS)
+redteam: ## Build the redteam image and run the guest-side suite on live machines (ARGS="--phases open")
+	$(NIX) build ./images#packages.$(REDTEAM_SYSTEM).redteam --out-link $(REDTEAM_RESULT) --print-build-logs
+	# -f removes the previous copy first: it is read-only (0444, from the Nix store), so a plain
+	# overwrite fails; chmod then leaves it writable for the next run.
+	cp -Lf $(REDTEAM_RESULT) $(REDTEAM_IMAGE)
+	chmod u+w $(REDTEAM_IMAGE)
+	sh redteam/run.sh --image $(REDTEAM_IMAGE) $(ARGS)
 
 .PHONY: doc
 doc: ## Build API docs; broken links and missing docs are errors

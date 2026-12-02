@@ -25,7 +25,15 @@
       );
     in
     {
-      packages = lib.genAttrs systems (system: lib.mapAttrs (name: _: images.build name system) bases);
+      packages = lib.genAttrs systems (
+        system:
+        # The published bases, plus the local-only redteam probe image, which
+        # `lib.images` (what CI publishes) leaves out.
+        lib.mapAttrs (name: _: images.build name system) bases
+        // {
+          redteam = images.buildRedteam system;
+        }
+      );
 
       # What CI publishes: each output's directory, repository, moving tag and aliases.
       lib.images = lib.mapAttrs (name: _: naming.base name // { directory = name; }) bases;

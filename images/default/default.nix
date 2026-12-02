@@ -4,10 +4,14 @@
   guest,
   pin,
   image,
+  # Packages stacked on top of the default set, for an image built from this one
+  # (the redteam image adds socat). The default image passes none.
+  extraPackages ? [ ],
 }:
 let
-  # The CA bundle `cacert` installs, which Nix needs to fetch over TLS.
-  caBundle = "/etc/ssl/certs/ca-bundle.crt";
+  # The CA bundle `cacert` ships, pointed at by the SSL_CERT_FILE family so Nix,
+  # openssl and git all verify TLS over HTTPS.
+  caBundle = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
 
   # `nix profile add` links its packages here, so they reach `PATH`: `mchn exec` starts no
   # login shell, so the image config is the one place `PATH` is set.
@@ -61,13 +65,21 @@ let
       pkgs.busybox
       pkgs.nix
       pkgs.cacert
+      pkgs.openssl
+      pkgs.openssl.dev
       nixConf
       registry
       usrBinEnv
-    ];
+    ]
+    ++ extraPackages;
+    # `/include` and `/lib` bring the openssl.dev headers and its pkg-config files
+    # (found through PKG_CONFIG_PATH below) into the image, so a guest can build
+    # against openssl; `/lib` also carries the shared libraries.
     pathsToLink = [
       "/bin"
       "/etc"
+      "/include"
+      "/lib"
       "/usr"
     ];
   };
@@ -101,7 +113,10 @@ pkgs.dockerTools.buildLayeredImage {
     WorkingDir = guest.workingDir;
     Env = [
       "PATH=${profileBin}:/bin"
+      "PKG_CONFIG_PATH=/lib/pkgconfig"
+      "SSL_CERT_FILE=${caBundle}"
       "NIX_SSL_CERT_FILE=${caBundle}"
+      "GIT_SSL_CAINFO=${caBundle}"
     ];
     Labels = {
       "org.opencontainers.image.source" = "https://github.com/galaxyloop-labs/moonmchn";

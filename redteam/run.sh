@@ -215,11 +215,12 @@ run_phase() {
             deny='[]'
             ;;
         allowlist)
-            # github.com, codeload.github.com and cache.nixos.org are listed so
-            # the one-off nix install of openssl and socat can run in this phase:
-            # resolving nixpkgs#… fetches the flake from github.com, which 302-
-            # redirects to codeload.github.com (GitHub's archive host), and the
-            # binaries come from cache.nixos.org.
+            # github.com, codeload.github.com and cache.nixos.org are listed so the
+            # fallback nix install of openssl and socat can run in this phase when
+            # the image does not already carry them: resolving nixpkgs#… fetches the
+            # flake from github.com, which 302-redirects to codeload.github.com
+            # (GitHub's archive host), and the binaries come from cache.nixos.org.
+            # The redteam image bakes the tools in, so under it no install runs here.
             allow='["example.com", "github.com", "codeload.github.com", "cache.nixos.org"]'
             deny='[]'
             ;;
@@ -254,16 +255,21 @@ run_phase() {
     fi
 
     # Deeper probes (TLS with a chosen SNI, vsock) need openssl and socat. The
-    # guest's one-off nix install needs the network this phase's policy allows;
-    # without the tools the denied-flow and vsock probes cannot run, so the phase
-    # cannot produce its baseline — a setup error, not a silent pass.
-    if with_timeout 420 "$MCHN" exec "$name" --no-tty -- \
+    # redteam image (make redteam) bakes both in, so nothing is installed and the
+    # phase arms itself without the network. Against any other image, fall back to
+    # a one-off nix install, which needs the network this phase's policy allows.
+    # Either way, without the tools the denied-flow and vsock probes cannot run,
+    # so a missing install is a setup error, not a silent pass.
+    if "$MCHN" exec "$name" --no-tty -- \
+        sh -c 'command -v openssl >/dev/null 2>&1 && command -v socat >/dev/null 2>&1' >>"$report" 2>&1; then
+        printf '  booted %s · probe tools present\n' "$name"
+    elif with_timeout 420 "$MCHN" exec "$name" --no-tty -- \
         nix profile add nixpkgs#openssl nixpkgs#socat >>"$report" 2>&1; then
         printf '  booted %s · probe tools installed\n' "$name"
     else
         printf '  booted %s\n' "$name"
-        printf '  %s SETUP ERROR · probe tools (openssl, socat) would not install — phase skipped\n' "$NO"
-        printf 'setup error: probe tools (openssl, socat) would not install\n' >>"$report"
+        printf '  %s SETUP ERROR · probe tools (openssl, socat) unavailable — phase skipped\n' "$NO"
+        printf 'setup error: probe tools (openssl, socat) unavailable\n' >>"$report"
         "$MCHN" stop "$name" >/dev/null 2>&1 || true
         return 2
     fi

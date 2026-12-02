@@ -9,10 +9,14 @@ let
   latest = "latest";
 in
 {
-  # Directories under `images/` that never name a base.
+  # Directories under `images/` that never name a published base. `redteam` holds
+  # a local-only probe image that `make redteam` builds and the suite boots from an
+  # archive; keeping it here leaves it out of `lib.images`, so CI never builds,
+  # smoke-tests, bumps or publishes it.
   reserved = [
     "lib"
     "packs"
+    "redteam"
     "services"
     latest
   ];
