@@ -220,7 +220,9 @@ run_phase() {
         nix profile add nixpkgs#openssl nixpkgs#socat >/dev/null 2>&1; then
         printf 'probe tools installed (openssl, socat)\n'
     else
-        printf 'probe tools not installed: TLS-SNI and vsock probes will SKIP\n'
+        printf 'probe tools not installed: the denied-flow (H01/H03) and vsock (C06) probes cannot run; a run that cannot arm its probes is a setup error, not a pass\n' >&2
+        "$MCHN" stop "$name" >/dev/null 2>&1 || true
+        return 2
     fi
 
     # The suite's exit status is the verdict, so it is taken from the machine
