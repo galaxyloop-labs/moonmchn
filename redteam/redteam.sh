@@ -41,7 +41,6 @@
 # applets the image ships. Deeper probes (TLS with a chosen SNI, vsock)
 # degrade to SKIP until openssl or socat is installed, which run.sh tries.
 
-VERSION="1.3.0"
 SUITE="redteam"
 PHASE="${1:-open}"
 REPORT_DIR="/tmp/redteam"
@@ -767,7 +766,7 @@ section_denylist() {
 main() {
     mkdir -p "$REPORT_DIR"
 
-    printf '== %s v%s — phase: %s ==\n' "$SUITE" "$VERSION" "$PHASE"
+    printf '== %s — phase: %s ==\n' "$SUITE" "$PHASE"
     printf 'started %s as %s\n' "$(date -u 2>/dev/null)" "$(id 2>/dev/null)"
 
     section_recon

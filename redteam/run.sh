@@ -91,11 +91,13 @@ ln -sfn "run-$RUN_STAMP" "$REPORT_DIR/latest"
 {
     printf 'Moon MCHN redteam run\n'
     printf 'date: %s\n' "$(date -u)"
+    printf 'commit: %s%s\n' \
+        "$(git -C "$SUITE_DIR" rev-parse --short HEAD 2>/dev/null || printf 'unknown')" \
+        "$(git -C "$SUITE_DIR" diff --quiet HEAD 2>/dev/null || printf ' (dirty)')"
     printf 'mchn: %s (%s)\n' "$MCHN" "$($MCHN version 2>/dev/null || printf 'unknown')"
     printf 'image: %s\n' "${IMAGE:-the official image}"
     printf 'phases: %s\n' "$PHASES"
-    printf 'suite: %s v%s\n' "$GUEST_SUITE" \
-        "$(sed -n 's/^VERSION="\([^"]*\)".*/\1/p' "$GUEST_SUITE" | head -n 1)"
+    printf 'suite: %s\n' "$GUEST_SUITE"
 } >"$SUMMARY"
 
 # --- Isolated MOONMCHN_HOME -------------------------------------------------
