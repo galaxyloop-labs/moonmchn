@@ -135,11 +135,14 @@ useful.
 | phase | allow | deny | what it exercises |
 |---|---|---|---|
 | `open` | `["*"]` | `[]` | the default every fresh install boots with: the internet is reachable (expected WARN), while the built-in denies — a reserved link-local address, the guest link — must still hold |
-| `allowlist` | `["example.com", "github.com", "cache.nixos.org"]` | `[]` | a least-privilege list: named TLS flows pass, unnamed flows and unlisted hosts must be denied, and DNS still bypasses everything |
+| `allowlist` | `["example.com", "github.com", "codeload.github.com", "cache.nixos.org"]` | `[]` | a least-privilege list: named TLS flows pass, unnamed flows and unlisted hosts must be denied, and DNS still bypasses everything |
 | `denylist` | `["*"]` | `["example.com"]` | deny-by-hostname: truthful names are denied, unnamed flows are denied, but a hostile guest's chosen name (nip.io) still reaches the denied address |
 
-`github.com` and `cache.nixos.org` are in the allowlist only so the guest's
-one-off `nix` installs can fetch the probe tools in that phase too.
+`github.com`, `codeload.github.com` and `cache.nixos.org` are in the allowlist
+only so the guest's one-off `nix` install of the probe tools can run in that
+phase too: resolving `nixpkgs#…` fetches the flake from `github.com`, which
+302-redirects to `codeload.github.com` (GitHub's archive host), and the
+binaries come from `cache.nixos.org`.
 
 ## Probe catalog
 

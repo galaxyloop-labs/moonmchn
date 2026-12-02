@@ -215,9 +215,12 @@ run_phase() {
             deny='[]'
             ;;
         allowlist)
-            # github.com and cache.nixos.org are listed so the one-off nix
-            # installs that fetch openssl and socat can run in this phase too.
-            allow='["example.com", "github.com", "cache.nixos.org"]'
+            # github.com, codeload.github.com and cache.nixos.org are listed so
+            # the one-off nix install of openssl and socat can run in this phase:
+            # resolving nixpkgs#… fetches the flake from github.com, which 302-
+            # redirects to codeload.github.com (GitHub's archive host), and the
+            # binaries come from cache.nixos.org.
+            allow='["example.com", "github.com", "codeload.github.com", "cache.nixos.org"]'
             deny='[]'
             ;;
         denylist)
