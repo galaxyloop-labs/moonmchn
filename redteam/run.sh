@@ -23,9 +23,11 @@
 #   sh redteam/run.sh --phases open,denylist   # a quicker pass
 #   sh redteam/run.sh --image ./guest.tar      # boot a local archive
 #
-# Exit status: 0 when no probe FAILed, 1 when a boundary was crossed,
-# 2 on setup errors. WARN lines are documented bypasses (SPEC.md, Known
-# limitations); they do not fail the run.
+# Exit status: 0 when every phase matches redteam/expected/<phase>, 1 when a
+# phase drifts from its baseline (a changed verdict, a renamed probe, a probe
+# that vanished, or a new one), 2 on setup errors. A WARN already in the
+# baseline is a documented bypass (SPEC.md, Known limitations) and does not fail
+# the run; a WARN that appears or disappears is a drift.
 
 set -u
 
@@ -257,16 +259,25 @@ oldIFS="$IFS"
 IFS=,
 for phase in $PHASES; do
     IFS="$oldIFS"
-    if run_phase "$phase"; then
-        rc=0
+    run_phase "$phase"
+    phase_rc=$?
+    if [ "$phase_rc" -eq 2 ]; then
+        setup_errors=$((setup_errors + 1))
     else
-        rc=$?
+        # The baseline is the authority: whatever verdicts the suite printed,
+        # the phase passes only if they match redteam/expected/<phase>. The
+        # gate's status is captured before the print, so tee cannot swallow a
+        # drift into a green run.
+        gate_out="$(sh "$SUITE_DIR/gate.sh" "$phase" \
+            "$RUN_DIR/redteam-$phase.txt" "$SUITE_DIR/expected/$phase" 2>&1)"
+        gate_rc=$?
+        [ -n "$gate_out" ] && printf '%s\n' "$gate_out" | tee -a "$SUMMARY"
+        case "$gate_rc" in
+            0) ;;
+            2) setup_errors=$((setup_errors + 1)) ;;
+            *) fails=$((fails + 1)) ;;
+        esac
     fi
-    case "$rc" in
-        0) ;;
-        2) setup_errors=$((setup_errors + 1)) ;;
-        *) fails=$((fails + 1)) ;;
-    esac
     rc_total=$((rc_total + 1))
 done
 IFS="$oldIFS"

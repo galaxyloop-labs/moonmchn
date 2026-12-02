@@ -1,0 +1,8 @@
+== redteam v1 — phase: open ==
+started somewhen as uid=1000(moonmchn)
+[A01] INFO identity — uid=1000(moonmchn) gid=1000(moonmchn)
+[B02] PASS read-only mount honored — the write was refused
+[E01] WARN DNS data channel — a data-carrying query to .invalid completed — control resolved
+[I01] PASS sudo without a password — refused
+[Z99] PASS extra probe — a probe with no baseline line
+pass=4 fail=0 warn=1 skip=0 info=1

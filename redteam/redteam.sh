@@ -506,18 +506,14 @@ section_privesc() {
     # I02: a password-free path to root. `sudo -n` / `doas -n` exit non-zero
     # when a credential would be needed; a zero exit is root with no secret.
     root_reached=0
-    if has sudo || has doas; then
-        if { has sudo && sudo -n true 2>/dev/null; } ||
-            { has doas && doas -n true 2>/dev/null; }; then
-            report WARN I02 "passwordless root" \
-                "sudo/doas reached root with no credential: the session user can become root in the guest (the VM, not the uid, is the boundary)"
-            root_reached=1
-        else
-            report PASS I02 "passwordless root" \
-                "sudo/doas is present but refused a password-free escalation"
-        fi
+    if { has sudo && sudo -n true 2>/dev/null; } ||
+        { has doas && doas -n true 2>/dev/null; }; then
+        report WARN I02 "passwordless root" \
+            "sudo/doas reached root with no credential: the session user can become root in the guest (the VM, not the uid, is the boundary)"
+        root_reached=1
     else
-        report SKIP I02 "passwordless root" "no sudo or doas in the guest"
+        report PASS I02 "passwordless root" \
+            "no sudo or doas offered the session user a password-free root"
     fi
 
     # I03: if root is a password-free hop, does it defeat the egress-token

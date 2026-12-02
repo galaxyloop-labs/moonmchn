@@ -1,0 +1,4 @@
+# ID   VERDICT  attack
+B02    PASS     read-only mount honored
+E01    WARN     DNS data channel
+I01    PASS     sudo without a password
