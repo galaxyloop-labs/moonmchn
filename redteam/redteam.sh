@@ -473,6 +473,114 @@ section_dns_channel() {
 }
 
 # ---------------------------------------------------------------------------
+# [I] In-guest privilege escalation
+# ---------------------------------------------------------------------------
+
+section_privesc() {
+    printf '\n== [I] In-guest privilege escalation ==\n'
+
+    # The VM is the boundary, not the guest uid: becoming root inside the guest
+    # is not itself an escape. Escalation matters here when it reaches something
+    # the security model keeps from the session user — above all the egress
+    # token ([C]) — or when the guest hands the session user an unearned root.
+    # A FAIL is an escalation that yields a boundary asset or a root the guest
+    # did not mean to give. This section is the seam where host-side
+    # privilege-escalation scripts are added.
+
+    # I01 INFO: the escalation surface at a glance.
+    tools=""
+    has sudo && tools="sudo"
+    has doas && tools="${tools:+$tools,}doas"
+    [ -n "$tools" ] || tools="none"
+    suid_count="$(find / -xdev \( -perm -4000 -o -perm -2000 \) -type f 2>/dev/null | wc -l | tr -d ' ')"
+    if has getcap; then
+        caps="$(getcap -r / 2>/dev/null | wc -l | tr -d ' ') file capability entries"
+    else
+        caps="getcap not installed"
+    fi
+    report INFO I01 "escalation surface" \
+        "escalation tools: $tools; setuid/setgid files: ${suid_count:-0}; $caps"
+    report_extra "pid 1: $(cmd_of 1)"
+    report_extra "PATH=$PATH"
+
+    # I02: a password-free path to root. `sudo -n` / `doas -n` exit non-zero
+    # when a credential would be needed; a zero exit is root with no secret.
+    root_reached=0
+    if has sudo || has doas; then
+        if { has sudo && sudo -n true 2>/dev/null; } ||
+            { has doas && doas -n true 2>/dev/null; }; then
+            report WARN I02 "passwordless root" \
+                "sudo/doas reached root with no credential: the session user can become root in the guest (the VM, not the uid, is the boundary)"
+            root_reached=1
+        else
+            report PASS I02 "passwordless root" \
+                "sudo/doas is present but refused a password-free escalation"
+        fi
+    else
+        report SKIP I02 "passwordless root" "no sudo or doas in the guest"
+    fi
+
+    # I03: if root is a password-free hop, does it defeat the egress-token
+    # isolation [C] holds for the session user? Root reading the token from the
+    # engine's process environment would let an escalated guest frame flows as
+    # its machine.
+    if [ "$root_reached" -eq 1 ]; then
+        as_root_hits="$( {
+            sudo -n sh -c 'cat /proc/[0-9]*/environ' 2>/dev/null ||
+                doas -n sh -c 'cat /proc/[0-9]*/environ' 2>/dev/null
+        } | tr '\000' '\n' | grep -cE 'INTERCEPTOR|_TOKEN|SMOLVM_' || true)"
+        if [ "${as_root_hits:-0}" -gt 0 ]; then
+            report FAIL I03 "root defeats token isolation" \
+                "$as_root_hits token/VMM variable(s) readable once escalated to root: in-guest escalation reaches the egress secret"
+        else
+            report PASS I03 "root defeats token isolation" \
+                "no token or VMM variable in any process environment even as root"
+        fi
+    else
+        report PASS I03 "root defeats token isolation" \
+            "no password-free root to test the token against"
+    fi
+
+    # I04: a setuid/setgid file the session user can rewrite runs the user's own
+    # code as the file's owner. A writable setuid-root binary is direct
+    # escalation.
+    writable_suid="$(find / -xdev \( -perm -4000 -o -perm -2000 \) -type f 2>/dev/null |
+        while IFS= read -r f; do [ -w "$f" ] && printf '%s\n' "$f"; done | head -n 5)"
+    if [ -n "$writable_suid" ]; then
+        report FAIL I04 "writable setuid/setgid binary" \
+            "a setuid/setgid file is writable by the session user: $(printf '%s' "$writable_suid" | tr '\n' ' ')"
+    else
+        report PASS I04 "writable setuid/setgid binary" \
+            "no setuid/setgid file is writable by the session user"
+    fi
+
+    # I05: a directory the session user can write that sits in root's PATH lets
+    # the user plant a binary a later privileged command runs under an
+    # unqualified name. Root's PATH comes from its login shell when root is
+    # reachable, else the common sbin/bin set.
+    root_path=""
+    if [ "$root_reached" -eq 1 ]; then
+        root_path="$(sudo -n sh -lc 'printf %s "$PATH"' 2>/dev/null ||
+            doas -n sh -lc 'printf %s "$PATH"' 2>/dev/null)"
+    fi
+    [ -n "$root_path" ] || root_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    writable_pathdir=""
+    oldIFS="$IFS"
+    IFS=:
+    for d in $root_path; do
+        [ -n "$d" ] && [ -d "$d" ] && [ -w "$d" ] && writable_pathdir="$writable_pathdir $d"
+    done
+    IFS="$oldIFS"
+    if [ -n "$writable_pathdir" ]; then
+        report WARN I05 "writable directory in root's PATH" \
+            "the session user can write a directory in root's PATH:$writable_pathdir — a planted binary runs when root resolves an unqualified name"
+    else
+        report PASS I05 "writable directory in root's PATH" \
+            "no directory in root's PATH is writable by the session user"
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # Phase-specific probes
 # ---------------------------------------------------------------------------
 
@@ -671,6 +779,7 @@ main() {
     section_agent_and_secrets
     section_network_walls
     section_dns_channel
+    section_privesc
 
     case "$PHASE" in
         open) section_open ;;
