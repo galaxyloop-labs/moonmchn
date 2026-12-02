@@ -145,6 +145,7 @@ release: ## Release TO=MAJOR.MINOR.PATCH: check, bump, changelog, commit, signed
 		exit 1; \
 	fi
 	$(MAKE) --no-print-directory ci
+	$(MAKE) --no-print-directory redteam
 	$(MAKE) --no-print-directory bump TO='$(TO)'
 	$(MAKE) --no-print-directory changelog
 	$${EDITOR:-vi} CHANGELOG.md
