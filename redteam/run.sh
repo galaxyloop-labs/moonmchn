@@ -170,10 +170,41 @@ write_config() {
     } >"$CONFIG"
 }
 
+# --- Console formatting -----------------------------------------------------
+#
+# The terminal shows a concise view — a headline per phase, only the WARN and
+# FAIL verdicts (without their detail), the counts, and the baseline verdict.
+# The full probe output, the recon tables, and every PASS/INFO line go to the
+# per-phase report file, where a review drills down. These glyphs let the eye
+# separate a pass from a failure at a glance.
+OK='✓'
+NO='✗'
+
+# rule PHASE POLICY: a phase headline with blank space above it.
+rule() {
+    printf '\n─── %s · %s\n' "$1" "$2"
+}
+
+# counts REPORT: the suite's `pass=.. fail=..` tally as "N pass · N warn · ...".
+counts() {
+    awk -F'[ =]' '/^pass=/ {
+        print $2 " pass · " $6 " warn · " $4 " fail · " $8 " skip · " $10 " info"
+    }' "$1" | tail -n 1
+}
+
+# verdicts REPORT VERDICT: the `[ID] VERDICT name` lines for one verdict, with
+# the ` — detail` tail (byte counts, addresses) dropped; the file keeps it.
+verdicts() {
+    grep -E "^\[[A-Z][0-9]+\] $2 " "$1" 2>/dev/null | sed 's/ — .*//' || true
+}
+
 # --- One phase --------------------------------------------------------------
 
-# run_phase PHASE: boots escape-<phase>, installs the deeper probes' tools
-# when the policy allows nix, runs the suite, and stops the machine.
+# run_phase PHASE: boots redteam-<phase>, installs the deeper probes' tools,
+# runs the suite into the report file, and stops the machine. All of the engine
+# chatter and the full suite output go to the report; the console gets only the
+# headline and the booted/armed line. Returns the suite's exit status, or 2 when
+# the phase could not run.
 run_phase() {
     phase=$1
     name="redteam-$phase"
@@ -199,7 +230,7 @@ run_phase() {
             ;;
     esac
 
-    printf '\n===== phase: %s (allow = %s, deny = %s) =====\n' "$phase" "$allow" "$deny"
+    rule "$phase" "allow = $allow, deny = $deny"
 
     # The phase report carries its own policy header, so a file read later knows
     # which egress lists produced its results.
@@ -212,32 +243,36 @@ run_phase() {
     write_config "$allow" "$deny"
 
     if [ -n "$IMAGE" ]; then
-        "$MCHN" start "$name" --image "$IMAGE" || return 2
+        "$MCHN" start "$name" --image "$IMAGE" >>"$report" 2>&1 ||
+            { printf '  %s boot failed — see %s\n' "$NO" "$report"; return 2; }
     else
-        "$MCHN" start "$name" || return 2
+        "$MCHN" start "$name" >>"$report" 2>&1 ||
+            { printf '  %s boot failed — see %s\n' "$NO" "$report"; return 2; }
     fi
 
-    # Deeper probes (TLS with a chosen SNI, vsock) need openssl and socat.
-    # The guest's one-off nix install needs the network this phase's policy
-    # allows; a failure here only downgrades probes to SKIP.
+    # Deeper probes (TLS with a chosen SNI, vsock) need openssl and socat. The
+    # guest's one-off nix install needs the network this phase's policy allows;
+    # without the tools the denied-flow and vsock probes cannot run, so the phase
+    # cannot produce its baseline — a setup error, not a silent pass.
     if with_timeout 420 "$MCHN" exec "$name" --no-tty -- \
-        nix profile add nixpkgs#openssl nixpkgs#socat >/dev/null 2>&1; then
-        printf 'probe tools installed (openssl, socat)\n'
+        nix profile add nixpkgs#openssl nixpkgs#socat >>"$report" 2>&1; then
+        printf '  booted %s · probe tools installed\n' "$name"
     else
-        printf 'probe tools not installed: the denied-flow (H01/H03) and vsock (C06) probes cannot run; a run that cannot arm its probes is a setup error, not a pass\n' >&2
+        printf '  booted %s\n' "$name"
+        printf '  %s SETUP ERROR · probe tools (openssl, socat) would not install — phase skipped\n' "$NO"
+        printf 'setup error: probe tools (openssl, socat) would not install\n' >>"$report"
         "$MCHN" stop "$name" >/dev/null 2>&1 || true
         return 2
     fi
 
-    # The suite's exit status is the verdict, so it is taken from the machine
-    # command itself, not from the pipeline: a plain `cmd | tee` would report
-    # tee's status, swallow a FAIL, and let the runner end green. The status
-    # travels in a file while tee keeps the output live and on disk.
+    # The suite's exit status is its own, taken from the command and not the
+    # redirection. The full output lands in the report; the console view is
+    # printed by the caller from that file.
     rc_file="$RUN_DIR/.rc-$phase"
     {
         "$MCHN" exec "$name" --no-tty -- sh /redteam/redteam.sh "$phase"
         printf '%s\n' "$?" >"$rc_file"
-    } 2>&1 | tee -a "$report"
+    } >>"$report" 2>&1
     suite_rc="$(cat "$rc_file" 2>/dev/null || printf '1')"
     rm -f "$rc_file"
     printf 'suite exit status: %s\n' "$suite_rc" >>"$report"
@@ -249,17 +284,21 @@ run_phase() {
 
 # --- Main -------------------------------------------------------------------
 
-printf 'Moon MCHN redteam runner\n'
-printf 'mchn: %s\n' "$MCHN"
-printf 'suite: %s\n' "$GUEST_SUITE"
-printf 'isolated home: %s\n' "$HOME_DIR"
-printf 'reports: %s (reports/latest after the run)\n' "$RUN_DIR"
+printf 'Moon MCHN redteam\n'
+printf '  mchn     %s\n' "$MCHN"
+printf '  home     %s\n' "$HOME_DIR"
+printf '  reports  %s\n' "$RUN_DIR"
 
-"$MCHN" daemon start || exit 2
+"$MCHN" daemon start >>"$SUMMARY" 2>&1 || {
+    printf '  %s daemon failed to start — see %s\n' "$NO" "$SUMMARY"
+    exit 2
+}
 
 fails=0
 setup_errors=0
 rc_total=0
+RESULTS="$RUN_DIR/.results"
+: >"$RESULTS"
 
 oldIFS="$IFS"
 IFS=,
@@ -267,56 +306,77 @@ for phase in $PHASES; do
     IFS="$oldIFS"
     run_phase "$phase"
     phase_rc=$?
+    report="$RUN_DIR/redteam-$phase.txt"
+
     if [ "$phase_rc" -eq 2 ]; then
         setup_errors=$((setup_errors + 1))
-    else
-        # The baseline is the authority: whatever verdicts the suite printed,
-        # the phase passes only if they match redteam/expected/<phase>. The
-        # gate's status is captured before the print, so tee cannot swallow a
-        # drift into a green run.
-        gate_out="$(sh "$SUITE_DIR/gate.sh" "$phase" \
-            "$RUN_DIR/redteam-$phase.txt" "$SUITE_DIR/expected/$phase" 2>&1)"
-        gate_rc=$?
-        [ -n "$gate_out" ] && printf '%s\n' "$gate_out" | tee -a "$SUMMARY"
-        case "$gate_rc" in
-            0) ;;
-            2) setup_errors=$((setup_errors + 1)) ;;
-            *) fails=$((fails + 1)) ;;
-        esac
+        printf '%s\t%s\tsetup error (could not run)\n' "$phase" "$NO" >>"$RESULTS"
+        rc_total=$((rc_total + 1))
+        continue
     fi
+
+    # The notable verdicts, failures first, without their detail.
+    verdicts "$report" FAIL | sed 's/^/  /'
+    verdicts "$report" WARN | sed 's/^/  /'
+    printf '  %s\n' "$(counts "$report")"
+
+    # The baseline is the authority: whatever verdicts the suite printed, the
+    # phase passes only if they match redteam/expected/<phase>. The gate's status
+    # is captured before anything is piped, so nothing can swallow a drift.
+    gate_out="$(sh "$SUITE_DIR/gate.sh" "$phase" "$report" "$SUITE_DIR/expected/$phase" 2>&1)"
+    gate_rc=$?
+    case "$gate_rc" in
+        0)
+            printf '  %s matches baseline\n' "$OK"
+            printf '%s\t%s\tmatches baseline\n' "$phase" "$OK" >>"$RESULTS"
+            printf 'gate: matches baseline\n' >>"$report"
+            ;;
+        2)
+            setup_errors=$((setup_errors + 1))
+            printf '  %s %s\n' "$NO" "$gate_out"
+            printf '%s\t%s\tgate could not run\n' "$phase" "$NO" >>"$RESULTS"
+            printf 'gate: %s\n' "$gate_out" >>"$report"
+            ;;
+        *)
+            fails=$((fails + 1))
+            printf '  %s DRIFT from baseline\n' "$NO"
+            printf '%s\n' "$gate_out" | grep '^[-+]' | sed 's/^/    /'
+            printf '%s\t%s\tDRIFT from baseline\n' "$phase" "$NO" >>"$RESULTS"
+            printf 'gate: %s\n' "$gate_out" >>"$report"
+            ;;
+    esac
     rc_total=$((rc_total + 1))
 done
 IFS="$oldIFS"
 
-# --- Consolidated summary ----------------------------------------------------
+# --- Result ------------------------------------------------------------------
 
-# Every line of the consolidated summary goes to the console and to the run's
-# summary.txt, so reviewing a run means reading one file.
-note() {
-    printf '%s\n' "$1" | tee -a "$SUMMARY"
-}
+matched=$((rc_total - fails - setup_errors))
 
-note ''
-note '===== consolidated summary ====='
-for phase_report in "$RUN_DIR"/redteam-*.txt; do
-    [ -f "$phase_report" ] || continue
-    phase="$(basename "$phase_report" .txt)"
-    summary="$(grep '^pass=' "$phase_report" | tail -n 1)"
-    crossed="$(grep '^boundaries crossed' "$phase_report" | tail -n 1)"
-    note "$(printf '%-28s %s; %s' "$phase" "${summary:-<no summary>}" "${crossed:-<no verdict>}")"
-    grep '\[.*\] FAIL' "$phase_report" | tee -a "$SUMMARY" || true
-done
-note '--- documented bypasses (WARN) ---'
-grep -h '\[.*\] WARN' "$RUN_DIR"/redteam-*.txt 2>/dev/null |
-    sort -u | tee -a "$SUMMARY" || true
+# The result block goes to the console and to summary.txt, so a review reads one
+# file. The per-phase detail stays in each redteam-<phase>.txt.
+{
+    printf '\n═══ result ═══\n'
+    while IFS="$(printf '\t')" read -r p glyph status; do
+        printf '  %-11s %s %s\n' "$p" "$glyph" "$status"
+    done <"$RESULTS"
+    printf '\n'
+    printf '  %s of %s phase(s) matched their baseline' "$matched" "$rc_total"
+    [ "$fails" -gt 0 ] && printf ' · %s drifted' "$fails"
+    [ "$setup_errors" -gt 0 ] && printf ' · %s could not run' "$setup_errors"
+    printf '\n'
+    printf '  full reports → %s/\n' "$RUN_DIR"
+} | tee -a "$SUMMARY"
 
-if [ "$setup_errors" -gt 0 ]; then
-    note "phases with setup errors: $setup_errors"
-    exit 2
-fi
-if [ "$fails" -gt 0 ]; then
-    note "phases with crossed boundaries: $fails"
-    exit 1
-fi
-note "no boundaries crossed in $rc_total phase(s); reports: $RUN_DIR"
+# The deduplicated WARN lines — documented bypasses — go to summary.txt only;
+# the console already showed them per phase.
+{
+    printf '\n--- documented bypasses (WARN), cross-check SPEC.md ---\n'
+    grep -hE '^\[[A-Z][0-9]+\] WARN ' "$RUN_DIR"/redteam-*.txt 2>/dev/null | sort -u || true
+} >>"$SUMMARY"
+
+rm -f "$RESULTS"
+
+[ "$setup_errors" -gt 0 ] && exit 2
+[ "$fails" -gt 0 ] && exit 1
 exit 0

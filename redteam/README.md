@@ -115,9 +115,10 @@ redteam/reports/
 
 `summary.txt` carries the run's provenance header — date, the commit the run
 ran against (with a `(dirty)` flag for an uncommitted tree), the `mchn` binary
-and its version, the image, the phases — then one line per phase with its
-verdict counts, every FAIL line, the deduplicated WARN lines, and any drift the
-gate reported. A review is:
+and its version, the image, the phases — then the result block: one line per
+phase with its baseline verdict (matches / drift / setup error), the overall
+tally, and the deduplicated WARN lines. Every per-phase verdict, the counts, and
+the recon tables live in each `redteam-<phase>.txt`. A review is:
 
 ```sh
 cat redteam/reports/latest/summary.txt
