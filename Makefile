@@ -54,7 +54,7 @@ nix-fmt-check: ## Fail if any Nix file is not formatted
 .PHONY: workflows-check
 workflows-check: ## Lint the GitHub Actions workflows and their scripts; audit them and Dependabot's config
 	$(ACTIONLINT) -shellcheck=$(SHELLCHECK)
-	$(SHELLCHECK) .github/scripts/*.sh
+	$(SHELLCHECK) .github/scripts/*.sh redteam/*.sh redteam/tests/*.sh
 	$(ZIZMOR) --offline .
 
 .PHONY: check
@@ -77,6 +77,10 @@ test-unit: ## Run unit tests only (libraries and binary)
 .PHONY: test-integration
 test-integration: ## Run integration tests only (crates/*/tests/)
 	$(CARGO) test --workspace --all-features --test '*'
+
+.PHONY: redteam
+redteam: ## Run the guest-side red-team suite on live machines (ARGS, e.g. ARGS="--phases open")
+	sh redteam/run.sh $(ARGS)
 
 .PHONY: doc
 doc: ## Build API docs; broken links and missing docs are errors

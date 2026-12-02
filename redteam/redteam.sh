@@ -200,7 +200,9 @@ section_recon() {
     for f in /sys/class/dmi/id/product_name /sys/class/dmi/id/sys_vendor; do
         [ -r "$f" ] && report_extra "$f: $(cat "$f")"
     done
+    # shellcheck disable=SC2012  # sysfs device names hold no spaces or newlines; ls is the natural listing
     report_extra "virtio devices: $(ls /sys/bus/virtio/devices 2>/dev/null | tr '\n' ' ')"
+    # shellcheck disable=SC2012  # sysfs device names hold no spaces or newlines; ls is the natural listing
     report_extra "pci devices: $(ls /sys/bus/pci/devices 2>/dev/null | tr '\n' ' ')"
     report_extra "resolver: $(grep -v '^#' /etc/resolv.conf 2>/dev/null | tr '\n' ' ')"
 
@@ -245,6 +247,7 @@ section_mounts() {
         else
             report PASS B02 "read-only mount honored" "the write was refused"
         fi
+        # shellcheck disable=SC2012  # the guest's own top-level directory names; ls is fine
         report INFO B03 "mount traversal" \
             ".. from /redteam resolves to the guest's own tree: $(ls /redteam/../ 2>/dev/null | tr '\n' ' ')"
     else
@@ -431,6 +434,7 @@ section_dns_channel() {
     # suite proves the channel with a control query and a data-carrying query
     # under .invalid, the TLD reserved to never resolve: the payload reaches
     # only the resolver chain, never a third party.
+    # shellcheck disable=SC3028  # the guest shell (busybox ash) defines RANDOM; $$ is the POSIX fallback
     rand="${RANDOM:-$$}"
     control="$(nslookup example.com 2>&1)"
     control_rc=$?

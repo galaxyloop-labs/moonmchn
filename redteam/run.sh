@@ -66,6 +66,7 @@ if [ -z "$MCHN" ]; then
     fi
 fi
 if [ -z "$MCHN" ] || [ ! -x "$MCHN" ]; then
+    # shellcheck disable=SC2016  # literal backticks in a help message, not a command substitution
     printf 'mchn not found: build it with `cargo build -p moonmchn-cli`,\n' >&2
     printf 'install it on PATH, or pass --mchn <path>.\n' >&2
     exit 2
@@ -106,6 +107,7 @@ HOME_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mchn-redteam.XXXXXX")"
 export MOONMCHN_HOME="$HOME_DIR"
 CONFIG="$HOME_DIR/config.toml"
 
+# shellcheck disable=SC2329  # invoked indirectly by the trap below
 cleanup() {
     "$MCHN" daemon stop --force >/dev/null 2>&1 || true
     if [ "$KEEP" -eq 1 ]; then
