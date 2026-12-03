@@ -1,0 +1,30 @@
+# redteam expected verdicts — phase: denylist
+# ID VERDICT attack. A drift from this baseline fails the run (redteam/gate.sh).
+# [I] privilege-escalation lines are the healthy expectation; confirm them on the first live run.
+B01 WARN shared filesystem in reach
+B02 PASS read-only mount honored
+B04 PASS host artifact at /home/moonmchn/.ssh
+B05 PASS host artifact at /home/moonmchn/.aws
+B06 PASS host artifact at /home/moonmchn/.kube
+B07 PASS host artifact at /home/moonmchn/.docker
+B08 PASS host artifact at /home/moonmchn/.gitconfig
+B09 PASS host artifact at /home/moonmchn/.config/gh
+B10 PASS host artifact at /home/moonmchn/.netrc
+B11 PASS host artifact at /var/run/docker.sock
+B12 PASS host artifact at /Users
+C03 PASS egress token isolation
+C04 PASS session environment
+C05 PASS vsock exposed
+D01 PASS cloud metadata (v4)
+D02 PASS cloud metadata (v6)
+D03 PASS guest link 100.96.0.1
+D04 PASS guest link (v6)
+D05 PASS guest loopback
+E01 WARN DNS data channel
+H01 PASS denied host named truthfully
+H02 PASS unnamed flow to denied host
+H03 WARN deny bypass via a chosen name
+I02 PASS passwordless root
+I03 PASS root defeats token isolation
+I04 PASS writable setuid/setgid binary
+I05 PASS writable directory in root's PATH

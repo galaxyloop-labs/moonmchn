@@ -54,7 +54,7 @@ nix-fmt-check: ## Fail if any Nix file is not formatted
 .PHONY: workflows-check
 workflows-check: ## Lint the GitHub Actions workflows and their scripts; audit them and Dependabot's config
 	$(ACTIONLINT) -shellcheck=$(SHELLCHECK)
-	$(SHELLCHECK) .github/scripts/*.sh
+	$(SHELLCHECK) .github/scripts/*.sh redteam/*.sh redteam/tests/*.sh
 	$(ZIZMOR) --offline .
 
 .PHONY: check
@@ -77,6 +77,23 @@ test-unit: ## Run unit tests only (libraries and binary)
 .PHONY: test-integration
 test-integration: ## Run integration tests only (crates/*/tests/)
 	$(CARGO) test --workspace --all-features --test '*'
+
+# The redteam suite boots a locally-built image with openssl and socat baked in, so its probes arm
+# themselves with no in-guest install (which fetches from github and is flaky). It is a Linux image;
+# on macOS Nix builds it through the configured Linux builder. The image is never published: images/
+# lib/naming.nix reserves `redteam` out of the set CI builds and publishes.
+REDTEAM_SYSTEM ?= $(shell uname -m | sed 's/^arm64$$/aarch64/; s/$$/-linux/')
+REDTEAM_RESULT = $(CURDIR)/images/result-redteam
+REDTEAM_IMAGE = $(CURDIR)/images/redteam.tar.gz
+
+.PHONY: redteam
+redteam: ## Build the redteam image and run the guest-side suite on live machines (ARGS="--phases open")
+	$(NIX) build ./images#packages.$(REDTEAM_SYSTEM).redteam --out-link $(REDTEAM_RESULT) --print-build-logs
+	# -f removes the previous copy first: it is read-only (0444, from the Nix store), so a plain
+	# overwrite fails; chmod then leaves it writable for the next run.
+	cp -Lf $(REDTEAM_RESULT) $(REDTEAM_IMAGE)
+	chmod u+w $(REDTEAM_IMAGE)
+	sh redteam/run.sh --image $(REDTEAM_IMAGE) $(ARGS)
 
 .PHONY: doc
 doc: ## Build API docs; broken links and missing docs are errors
@@ -141,6 +158,7 @@ release: ## Release TO=MAJOR.MINOR.PATCH: check, bump, changelog, commit, signed
 		exit 1; \
 	fi
 	$(MAKE) --no-print-directory ci
+	$(MAKE) --no-print-directory redteam
 	$(MAKE) --no-print-directory bump TO='$(TO)'
 	$(MAKE) --no-print-directory changelog
 	$${EDITOR:-vi} CHANGELOG.md
