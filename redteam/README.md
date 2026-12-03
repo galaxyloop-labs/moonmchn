@@ -52,22 +52,36 @@ stops a release.
 cargo build -p moonmchn-cli                   # provides target/debug/mchn
 make redteam                                  # all three phases
 make redteam ARGS="--phases open,denylist"    # a quicker pass
-make redteam ARGS="--image ./guest.tar"       # a local docker-save archive
 make redteam ARGS="--keep"                    # keep the machines and home for poking
+sh redteam/run.sh --image ./guest.tar         # boot another image instead
 ```
 
-`make redteam` calls `redteam/run.sh`, which:
+`make redteam` first builds the redteam image, `images/redteam`: the default
+image plus `socat`, so the guest carries both probe tools, `openssl` for the TLS
+probes and `socat` for the vsock probe, with nothing to install. It is a Linux
+image: on macOS, Nix builds it through a Linux builder, such as nix-darwin's
+`nix.linux-builder` ([Building](../images/README.md#building)). It never leaves
+your machine: CI neither builds nor publishes it, so `socat` stays out of the
+image real machines boot.
+
+`make redteam` then copies the image to `images/redteam.tar.gz` and runs
+`redteam/run.sh --image images/redteam.tar.gz`, which:
 
 1. creates a throwaway `MOONMCHN_HOME` — your real configuration, daemon, and
    machines are never touched;
 2. writes three configurations from `mchn setup`'s host detection, differing
    only in `[egress]` and a read-only mount of this directory at `/redteam`;
 3. for each phase (`open`, `allowlist`, `denylist`), boots `redteam-<phase>`,
-   installs `openssl` and `socat` with a one-off `nix profile add` (a failed
-   install is a setup error, not a silent pass), runs
+   checks that the probe tools are present, runs
    `sh /redteam/redteam.sh <phase>`, and stops the machine;
 4. diffs each phase's verdicts against its baseline (see The gate) and prints a
    consolidated summary; every run logs its results under its own directory.
+
+Another image may lack the tools: an archive or registry reference passed to
+`run.sh --image`, or the official image `run.sh` boots without one. Step 3 then
+installs them with a one-off `nix profile add` in the guest, which needs the
+network the phase's policy allows. Without the tools the denied-flow and vsock
+probes cannot run, so a failed install is a setup error.
 
 Exit status: `0` every phase matched its baseline, `1` a phase drifted, `2` a
 phase could not run at all.
@@ -140,9 +154,10 @@ useful.
 
 `github.com`, `codeload.github.com` and `cache.nixos.org` are in the allowlist
 only so the guest's one-off `nix` install of the probe tools can run in that
-phase too: resolving `nixpkgs#…` fetches the flake from `github.com`, which
-302-redirects to `codeload.github.com` (GitHub's archive host), and the
-binaries come from `cache.nixos.org`.
+phase too, for an image that lacks them: resolving `nixpkgs#…` fetches the
+flake from `github.com`, which 302-redirects to `codeload.github.com` (GitHub's
+archive host), and the binaries come from `cache.nixos.org`. The redteam image
+carries the tools, so under `make redteam` no install runs.
 
 ## Probe catalog
 
@@ -220,9 +235,10 @@ baseline so the regression side keeps watching it.
 `crates/moonmchn/tests/egress.rs` already watches the decider from the daemon
 side on every CI run. This suite is the guest-side companion, but it boots real
 microVMs through the engine, and smolmachines has not been measured on a GitHub
-runner; a run also reaches third-party hosts (example.com, nip.io,
-cache.nixos.org), so an outage would turn a job red on something that is not a
-regression. Until a Linux engine run on a runner is measured, the suite stays a
-local gate — `make redteam`, and `make release`. The natural first CI step, when
-it comes, is a job against a locally built archive (`--image ./images/...`) that
-fails on a drift and tolerates the baseline's WARNs.
+runner; a run also reaches third-party hosts (example.com and nip.io from the
+guest, GitHub and cache.nixos.org to build the image), so an outage would turn
+a job red on something that is not a regression. Until a Linux engine run on a
+runner is measured, the suite stays a local gate — `make redteam`, and
+`make release`. The natural first CI step, when it comes, is a job running
+`make redteam`: it boots a locally built archive, and its gate fails a drift and
+tolerates the baseline's WARNs.

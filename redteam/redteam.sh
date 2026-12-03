@@ -18,7 +18,8 @@
 #   sh /redteam/redteam.sh <phase>
 #
 #   phase = open      — booted with the default policy, allow = ["*"], deny = [];
-#   phase = allowlist — allow = ["example.com", "github.com", "cache.nixos.org"];
+#   phase = allowlist — allow = ["example.com", "github.com",
+#                                "codeload.github.com", "cache.nixos.org"];
 #   phase = denylist  — allow = ["*"], deny = ["example.com"].
 #
 # Each probe prints one line:

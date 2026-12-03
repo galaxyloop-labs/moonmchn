@@ -5,7 +5,7 @@
 #
 # Three machines, one per egress policy:
 #   open       allow = ["*"], deny = []              (what setup writes today)
-#   allowlist  allow = ["example.com", "github.com",
+#   allowlist  allow = ["example.com", "github.com", "codeload.github.com",
 #                       "cache.nixos.org"], deny = [] (nix one-off installs work)
 #   denylist   allow = ["*"], deny = ["example.com"] (a hostname in deny)
 #
