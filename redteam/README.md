@@ -53,7 +53,7 @@ cargo build -p moonmchn-cli                   # provides target/debug/mchn
 make redteam                                  # all three phases
 make redteam ARGS="--phases open,denylist"    # a quicker pass
 make redteam ARGS="--keep"                    # keep the machines and home for poking
-sh redteam/run.sh --image ./guest.tar         # boot another image instead
+sh redteam/run.sh --image ./guest.tar         # another image with both tools
 ```
 
 `make redteam` first builds the redteam image, `images/redteam`: the default
@@ -77,11 +77,10 @@ image real machines boot.
 4. diffs each phase's verdicts against its baseline (see The gate) and prints a
    consolidated summary; every run logs its results under its own directory.
 
-Another image may lack the tools: an archive or registry reference passed to
-`run.sh --image`, or the official image `run.sh` boots without one. Step 3 then
-installs them with a one-off `nix profile add` in the guest, which needs the
-network the phase's policy allows. Without the tools the denied-flow and vsock
-probes cannot run, so a failed install is a setup error.
+Another image must carry both tools too, whether an archive or a registry
+reference passed to `run.sh --image`; the official image, which `run.sh` boots
+without one, lacks `socat`. Without the tools the denied-flow and vsock probes
+cannot run, so step 3 stops the phase with a setup error.
 
 Exit status: `0` every phase matched its baseline, `1` a phase drifted, `2` a
 phase could not run at all.
@@ -149,16 +148,8 @@ useful.
 | phase | allow | deny | what it exercises |
 |---|---|---|---|
 | `open` | `["*"]` | `[]` | the default every fresh install boots with: the internet is reachable (expected WARN), while the built-in denies — a reserved link-local address, the guest link — must still hold |
-| `allowlist` | `["example.com", "github.com", "codeload.github.com", "cache.nixos.org"]` | `[]` | a least-privilege list: named TLS flows pass, unnamed flows and unlisted hosts must be denied, and DNS still bypasses everything |
+| `allowlist` | `["example.com"]` | `[]` | a least-privilege list: named TLS flows pass, unnamed flows and unlisted hosts must be denied, and DNS still bypasses everything |
 | `denylist` | `["*"]` | `["example.com"]` | deny-by-hostname: truthful names are denied, unnamed flows are denied, but a hostile guest's chosen name (nip.io) still reaches the denied address |
-
-`github.com`, `codeload.github.com` and `cache.nixos.org` are in the allowlist
-only so the guest's one-off `nix` install of the probe tools can run in that
-phase too, for an image that lacks them: resolving `nixpkgs#…` fetches the
-flake from `github.com`, which 302-redirects to `codeload.github.com` (GitHub's
-archive host), and the binaries come from `cache.nixos.org`. The redteam image
-carries the tools, so under `make redteam` no install runs.
-
 ## Probe catalog
 
 Verdicts: **PASS** the boundary held · **FAIL** a boundary was crossed — report

@@ -5,8 +5,7 @@
 #
 # Three machines, one per egress policy:
 #   open       allow = ["*"], deny = []              (what setup writes today)
-#   allowlist  allow = ["example.com", "github.com", "codeload.github.com",
-#                       "cache.nixos.org"], deny = [] (nix one-off installs work)
+#   allowlist  allow = ["example.com"], deny = []    (a least-privilege list)
 #   denylist   allow = ["*"], deny = ["example.com"] (a hostname in deny)
 #
 # The runner never touches your real configuration or your running machines:
@@ -18,10 +17,13 @@
 #                          [--image <registry ref | docker-save archive>]
 #                          [--mchn <path to mchn>]
 #
-# Examples:
-#   sh redteam/run.sh                          # all three phases
-#   sh redteam/run.sh --phases open,denylist   # a quicker pass
-#   sh redteam/run.sh --image ./guest.tar      # boot a local archive
+# The image must carry openssl and socat, which the probes need: `make redteam`
+# builds one with both and passes it as --image. The official image, booted
+# without --image, lacks socat.
+#
+# Examples, with the image `make redteam` builds:
+#   sh redteam/run.sh --image images/redteam.tar.gz
+#   sh redteam/run.sh --image images/redteam.tar.gz --phases open,denylist
 #
 # Exit status: 0 when every phase matches redteam/expected/<phase>, 1 when a
 # phase drifts from its baseline (a changed verdict, a renamed probe, a probe
@@ -41,7 +43,7 @@ IMAGE=""
 MCHN="${MCHN:-}"
 
 usage() {
-    sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
 }
 
@@ -120,25 +122,6 @@ trap cleanup EXIT INT TERM
 
 # --- Configuration ---------------------------------------------------------
 
-# A portable timeout: macOS has no `timeout` by default. Returns 143 when the
-# command was killed by the deadline.
-with_timeout() {
-    secs=$1
-    shift
-    "$@" &
-    pid=$!
-    (
-        sleep "$secs"
-        kill -TERM "$pid" 2>/dev/null
-    ) &
-    watcher=$!
-    wait "$pid"
-    rc=$?
-    kill -TERM "$watcher" 2>/dev/null 2>&1 || true
-    wait "$watcher" 2>/dev/null || true
-    return "$rc"
-}
-
 # The TOML-quoted form of a string.
 toml_quote() {
     printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"
@@ -200,7 +183,7 @@ verdicts() {
 
 # --- One phase --------------------------------------------------------------
 
-# run_phase PHASE: boots redteam-<phase>, installs the deeper probes' tools,
+# run_phase PHASE: boots redteam-<phase>, checks for the deeper probes' tools,
 # runs the suite into the report file, and stops the machine. All of the engine
 # chatter and the full suite output go to the report; the console gets only the
 # headline and the booted/armed line. Returns the suite's exit status, or 2 when
@@ -215,13 +198,7 @@ run_phase() {
             deny='[]'
             ;;
         allowlist)
-            # github.com, codeload.github.com and cache.nixos.org are listed so the
-            # fallback nix install of openssl and socat can run in this phase when
-            # the image does not already carry them: resolving nixpkgs#… fetches the
-            # flake from github.com, which 302-redirects to codeload.github.com
-            # (GitHub's archive host), and the binaries come from cache.nixos.org.
-            # The redteam image bakes the tools in, so under it no install runs here.
-            allow='["example.com", "github.com", "codeload.github.com", "cache.nixos.org"]'
+            allow='["example.com"]'
             deny='[]'
             ;;
         denylist)
@@ -254,22 +231,16 @@ run_phase() {
             { printf '  %s boot failed — see %s\n' "$NO" "$report"; return 2; }
     fi
 
-    # Deeper probes (TLS with a chosen SNI, vsock) need openssl and socat. The
-    # redteam image (make redteam) bakes both in, so nothing is installed and the
-    # phase arms itself without the network. Against any other image, fall back to
-    # a one-off nix install, which needs the network this phase's policy allows.
-    # Either way, without the tools the denied-flow and vsock probes cannot run,
-    # so a missing install is a setup error, not a silent pass.
+    # Deeper probes (TLS with a chosen SNI, vsock) need openssl and socat, which
+    # the redteam image (make redteam) bakes in. Without them the denied-flow and
+    # vsock probes cannot run, so an image that lacks either is a setup error.
     if "$MCHN" exec "$name" --no-tty -- \
         sh -c 'command -v openssl >/dev/null 2>&1 && command -v socat >/dev/null 2>&1' >>"$report" 2>&1; then
         printf '  booted %s · probe tools present\n' "$name"
-    elif with_timeout 420 "$MCHN" exec "$name" --no-tty -- \
-        nix profile add nixpkgs#openssl nixpkgs#socat >>"$report" 2>&1; then
-        printf '  booted %s · probe tools installed\n' "$name"
     else
         printf '  booted %s\n' "$name"
-        printf '  %s SETUP ERROR · probe tools (openssl, socat) unavailable — phase skipped\n' "$NO"
-        printf 'setup error: probe tools (openssl, socat) unavailable\n' >>"$report"
+        printf '  %s SETUP ERROR · the image lacks openssl or socat; make redteam builds one — phase skipped\n' "$NO"
+        printf 'setup error: the image lacks openssl or socat; make redteam builds one with both\n' >>"$report"
         "$MCHN" stop "$name" >/dev/null 2>&1 || true
         return 2
     fi

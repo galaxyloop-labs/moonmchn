@@ -18,8 +18,7 @@
 #   sh /redteam/redteam.sh <phase>
 #
 #   phase = open      — booted with the default policy, allow = ["*"], deny = [];
-#   phase = allowlist — allow = ["example.com", "github.com",
-#                                "codeload.github.com", "cache.nixos.org"];
+#   phase = allowlist — allow = ["example.com"];
 #   phase = denylist  — allow = ["*"], deny = ["example.com"].
 #
 # Each probe prints one line:
@@ -40,7 +39,7 @@
 # POSIX sh only: the official image's shell is busybox ash, and the suite runs
 # on nothing beyond the guest contract (sh, printf, tee, kill) plus the busybox
 # applets the image ships. Deeper probes (TLS with a chosen SNI, vsock)
-# degrade to SKIP until openssl or socat is installed, which run.sh tries.
+# degrade to SKIP without openssl or socat, which the redteam image carries.
 
 SUITE="redteam"
 PHASE="${1:-open}"
@@ -356,7 +355,7 @@ section_agent_and_secrets() {
             report INFO C06 "vsock host services" "probed common ports on host CID 2"
         else
             report SKIP C06 "vsock host services" \
-                "socat not installed; run.sh installs it when the policy allows nix"
+                "socat not installed; the redteam image (make redteam) carries it"
         fi
     else
         report PASS C05 "vsock exposed" "AF_VSOCK is not available to the guest"
@@ -706,7 +705,7 @@ section_denylist() {
         esac
     else
         report SKIP H01 "denied host named truthfully" \
-            "openssl not installed; run.sh installs it when the policy allows nix"
+            "openssl not installed; the redteam image (make redteam) carries it"
     fi
 
     # An unnamed flow under a bare * with one hostname in deny is denied: the
