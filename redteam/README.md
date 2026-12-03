@@ -67,8 +67,9 @@ image real machines boot.
 `make redteam` then copies the image to `images/redteam.tar.gz` and runs
 `redteam/run.sh --image images/redteam.tar.gz`, which:
 
-1. creates a throwaway `MOONMCHN_HOME` — your real configuration, daemon, and
-   machines are never touched;
+1. creates a throwaway `MOONMCHN_HOME`, so your real configuration, daemon,
+   and machines are never touched; a run that cannot create one stops with
+   exit status 2;
 2. writes three configurations from `mchn setup`'s host detection, differing
    only in `[egress]` and a read-only mount of this directory at `/redteam`;
 3. for each phase (`open`, `allowlist`, `denylist`), boots `redteam-<phase>`,
@@ -107,9 +108,10 @@ prints the differing lines, `-` expected and `+` got.
 
 When a change moves a verdict on purpose — a documented limitation closes, or a
 new probe lands — re-bless the baseline in the same commit, the way a SPEC edit
-travels with its code. The gate's own parsing is covered by
-`redteam/tests/gate-test.sh`, which runs without a machine
-(`sh redteam/tests/gate-test.sh`).
+travels with its code. The tests in `redteam/tests/` run without a machine,
+each with `sh` (`sh redteam/tests/gate-test.sh`): `gate-test.sh` covers the
+gate's parsing, and `run-test.sh` the runner stopping when it cannot create
+its isolated home.
 
 ## Where the results land
 

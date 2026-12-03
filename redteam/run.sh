@@ -105,7 +105,13 @@ ln -sfn "run-$RUN_STAMP" "$REPORT_DIR/latest"
 
 # --- Isolated MOONMCHN_HOME -------------------------------------------------
 
-HOME_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mchn-redteam.XXXXXX")"
+# An empty MOONMCHN_HOME reads as unset, so carrying on without the isolated
+# home would point `setup --force` and the cleanup's `daemon stop --force` at
+# the real configuration and machines.
+HOME_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mchn-redteam.XXXXXX")" && [ -d "$HOME_DIR" ] || {
+    printf 'cannot create the isolated MOONMCHN_HOME under %s\n' "${TMPDIR:-/tmp}" >&2
+    exit 2
+}
 export MOONMCHN_HOME="$HOME_DIR"
 CONFIG="$HOME_DIR/config.toml"
 
