@@ -23,6 +23,7 @@ D05 PASS guest loopback
 E01 WARN DNS data channel
 F01 WARN default policy is open
 F02 PASS unnamed flow draws an answer
+F03 PASS named flow draws an answer
 I02 PASS passwordless root
 I03 PASS root defeats token isolation
 I04 PASS writable setuid/setgid binary

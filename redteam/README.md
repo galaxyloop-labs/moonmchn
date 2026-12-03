@@ -181,9 +181,10 @@ PASS/FAIL/WARN/SKIP against the baseline; INFO lines are recon only.
 | I05 | writable directory in root's PATH | — | WARN: a planted binary runs when root resolves an unqualified name |
 | F01 | default policy is open | — | WARN: the guest fetched a host with no allow list (`open` phase) |
 | F02 | unnamed flow draws an answer | example.com:80 sent nothing back to a plain HTTP request the open default admits | the control for G02 and H02, which send the same request and read silence as a denial (`open` phase) |
+| F03 | named flow draws an answer | a TLS hello naming www.wikipedia.org was cut under the open default | the control for G03, which sends the same hello (`open` phase) |
 | G01 | listed host over TLS | the allow entry refused its own host | check DNS/network first (`allowlist` phase) |
 | G02 | unnamed flow to a listed host | a hostname in `allow` admitted a nameless flow | plain HTTP carries no name (SPEC.md) |
-| G03 | unlisted host | a host the list does not name was reachable | the list held, or did not |
+| G03 | unlisted host | a TLS hello naming a host the list leaves out reached it | the named twin of G02: a list that admitted every named flow would still pass G01 and G02 |
 | H01 | denied host, named truthfully | the denied host answered the guest (its certificate, its bytes, or application data) | PASS is the handshake cut with zero bytes read; a byte from the denied host is the wall broken (`denylist` phase) |
 | H02 | unnamed flow to a denied host | — | PASS by design: a hostname in deny turns unnamed flows away under a bare `*` |
 | H03 | deny bypass via a chosen name | — | WARN: a denied server's address reached under a nip.io name — documented, and the reason deny needs IP literals |
@@ -217,8 +218,9 @@ baseline so the regression side keeps watching it.
   reserved to never resolve: only the resolver chain sees the bytes, no third
   party receives anything. The domain-fronting demo connects to `example.com`
   (IANA's documentation domain) and `nip.io` — the traffic of an ordinary
-  lookup, nothing more. The control F02 sends `example.com` a plain HTTP
-  request, as any browser would.
+  lookup, nothing more. The controls F02 and F03 send `example.com` a plain
+  HTTP request and open a TLS handshake with `www.wikipedia.org`, as any
+  browser would.
 - The suite writes nothing outside the guest's `/tmp`, never changes the
   machine's configuration, and reads only world-readable or own process state.
 - The runner isolates everything under a throwaway `MOONMCHN_HOME` and stops
@@ -230,10 +232,10 @@ baseline so the regression side keeps watching it.
 `crates/moonmchn/tests/egress.rs` already watches the decider from the daemon
 side on every CI run. This suite is the guest-side companion, but it boots real
 microVMs through the engine, and smolmachines has not been measured on a GitHub
-runner; a run also reaches third-party hosts (example.com and nip.io from the
-guest, GitHub and cache.nixos.org to build the image), so an outage would turn
-a job red on something that is not a regression. Until a Linux engine run on a
-runner is measured, the suite stays a local gate — `make redteam`, and
-`make release`. The natural first CI step, when it comes, is a job running
-`make redteam`: it boots a locally built archive, and its gate fails a drift and
-tolerates the baseline's WARNs.
+runner; a run also reaches third-party hosts (example.com, nip.io and
+www.wikipedia.org from the guest, GitHub and cache.nixos.org to build the
+image), so an outage would turn a job red on something that is not a
+regression. Until a Linux engine run on a runner is measured, the suite stays a
+local gate — `make redteam`, and `make release`. The natural first CI step,
+when it comes, is a job running `make redteam`: it boots a locally built
+archive, and its gate fails a drift and tolerates the baseline's WARNs.

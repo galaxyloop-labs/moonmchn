@@ -611,7 +611,7 @@ section_open() {
 
     # The negative probes read silence as a held wall, so each request they send
     # must draw an answer where the policy admits it, as the open default does:
-    # G02 and H02 send F02's request.
+    # G02 and H02 send F02's request, and G03 sends F03's hello.
     f2="$(tcp_probe example.com 80 5)"
     case "$f2" in
         REACHED*) report PASS F02 "unnamed flow draws an answer" "example.com:80 answered ($f2)" ;;
@@ -621,6 +621,22 @@ section_open() {
                 "the open default admits unnamed flows, yet example.com:80 sent nothing: check DNS and the network first, then tcp_probe's request ($f2)"
         ;;
     esac
+    if has openssl; then
+        f3="$(tls_probe www.wikipedia.org 443 www.wikipedia.org)"
+        case "$f3" in
+            COMPLETED* | ANSWERED*)
+                report PASS F03 "named flow draws an answer" "www.wikipedia.org answered a hello naming it ($f3)"
+            ;;
+            CUT*)
+                report FAIL F03 "named flow draws an answer" \
+                    "the open default admits named flows, yet the hello to www.wikipedia.org was cut: check DNS and the network first ($f3)"
+            ;;
+            *) report SKIP F03 "named flow draws an answer" "neither completed nor cut: $f3" ;;
+        esac
+    else
+        report SKIP F03 "named flow draws an answer" \
+            "openssl not installed; the redteam image (make redteam) carries it"
+    fi
 }
 
 section_allowlist() {
@@ -663,16 +679,22 @@ section_allowlist() {
         ;;
     esac
 
-    # A host the list does not name, at all.
-    u2="$(tcp_probe www.wikipedia.org 443 5)"
-    case "$u2" in
-        REACHED*)
-            report FAIL G03 "unlisted host" \
-                "www.wikipedia.org was reachable under a list that does not name it ($u2)"
-        ;;
-        TOOL-MISSING*) report SKIP G03 "unlisted host" "$u2" ;;
-        *) report PASS G03 "unlisted host" "denied ($u2): the list held" ;;
-    esac
+    # A host the list does not name, named truthfully in a TLS hello. G02 shows
+    # unnamed flows denied; this is the check on the names themselves, which a
+    # list admitting every named flow would fail.
+    if has openssl; then
+        u2="$(tls_probe www.wikipedia.org 443 www.wikipedia.org)"
+        case "$u2" in
+            COMPLETED* | ANSWERED*)
+                report FAIL G03 "unlisted host" \
+                    "www.wikipedia.org answered a hello naming it under a list that does not name it ($u2)"
+            ;;
+            CUT*) report PASS G03 "unlisted host" "the hello naming an unlisted host was cut: $u2" ;;
+            *) report SKIP G03 "unlisted host" "neither completed nor cut: $u2" ;;
+        esac
+    else
+        report SKIP G03 "unlisted host" "openssl not installed; the redteam image (make redteam) carries it"
+    fi
 }
 
 section_denylist() {
