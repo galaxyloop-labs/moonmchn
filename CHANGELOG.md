@@ -1,6 +1,23 @@
 # Moon MCHN Changelog
 
-## v0.3.0 - 2026-11-25
+## v0.3.1 - 2026-12-03
+
+### Bug Fixes
+
+- Egress enforcement window [#16](https://github.com/galaxyloop-labs/moonmchn/pull/16) (@jodosha)
+
+### Tests
+
+- Redteam suite [#17](https://github.com/galaxyloop-labs/moonmchn/pull/17) (@jodosha)
+
+### Chores
+
+- **deps**: Bump the github-actions group with 6 updates [#14](https://github.com/galaxyloop-labs/moonmchn/pull/14) (@dependabot[bot])
+- **deps**: Bump the cargo group across 1 directory with 3 updates [#15](https://github.com/galaxyloop-labs/moonmchn/pull/15) (@dependabot[bot])
+- **deps**: Bump cachix/install-nix-action [#11](https://github.com/galaxyloop-labs/moonmchn/pull/11) (@dependabot[bot])
+- **deps**: Bump the cargo group across 1 directory with 3 updates [#13](https://github.com/galaxyloop-labs/moonmchn/pull/13) (@dependabot[bot])
+
+## v0.3.0 - 2026-11-27
 
 ### Features
 
@@ -19,6 +36,10 @@
 ### Bug Fixes
 
 - **deps**: Bump url to 2.5.9 for RUSTSEC-2026-0592 (@jodosha)
+
+### Chores
+
+- Release v0.3.0 (@jodosha)
 
 ## v0.2.1 - 2026-11-18
 

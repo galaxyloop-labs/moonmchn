@@ -70,6 +70,8 @@ commit_preprocessors = [
 ]
 
 commit_parsers = [
+  # PR #17 merged as `feat:`; it adds a test suite. The first parser that matches wins.
+  { sha = "a836aac2c900d07136eec21bd6276e14a1d8f9a3", group = "<!-- 5 -->Tests" },
   { message = "^feat", group = "<!-- 0 -->Features" },
   { message = "^fix", group = "<!-- 1 -->Bug Fixes" },
   { message = "^perf", group = "<!-- 2 -->Performance" },

@@ -664,7 +664,7 @@ dependencies = [
 
 [[package]]
 name = "moonmchn"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "close_fds",
  "getrandom 0.4.3",
@@ -691,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "moonmchn-smolmachines"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "moonmchn",
  "reqwest",
