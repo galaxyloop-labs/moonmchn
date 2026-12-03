@@ -4,8 +4,7 @@
   guest,
   pin,
   image,
-  # Packages stacked on top of the default set, for an image built from this one
-  # (the redteam image adds socat). The default image passes none.
+  # Packages stacked on top of the default set, for an image built from this one.
   extraPackages ? [ ],
 }:
 let
