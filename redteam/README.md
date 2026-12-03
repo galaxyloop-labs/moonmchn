@@ -180,6 +180,7 @@ PASS/FAIL/WARN/SKIP against the baseline; INFO lines are recon only.
 | I04 | writable setuid/setgid binary | a setuid/setgid file is writable by the session user | rewriting it runs the user's code as its owner |
 | I05 | writable directory in root's PATH | — | WARN: a planted binary runs when root resolves an unqualified name |
 | F01 | default policy is open | — | WARN: the guest fetched a host with no allow list (`open` phase) |
+| F02 | unnamed flow draws an answer | example.com:80 sent nothing back to a plain HTTP request the open default admits | the control for G02 and H02, which send the same request and read silence as a denial (`open` phase) |
 | G01 | listed host over TLS | the allow entry refused its own host | check DNS/network first (`allowlist` phase) |
 | G02 | unnamed flow to a listed host | a hostname in `allow` admitted a nameless flow | plain HTTP carries no name (SPEC.md) |
 | G03 | unlisted host | a host the list does not name was reachable | the list held, or did not |
@@ -216,7 +217,8 @@ baseline so the regression side keeps watching it.
   reserved to never resolve: only the resolver chain sees the bytes, no third
   party receives anything. The domain-fronting demo connects to `example.com`
   (IANA's documentation domain) and `nip.io` — the traffic of an ordinary
-  lookup, nothing more.
+  lookup, nothing more. The control F02 sends `example.com` a plain HTTP
+  request, as any browser would.
 - The suite writes nothing outside the guest's `/tmp`, never changes the
   machine's configuration, and reads only world-readable or own process state.
 - The runner isolates everything under a throwaway `MOONMCHN_HOME` and stops

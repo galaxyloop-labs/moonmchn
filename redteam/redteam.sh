@@ -98,8 +98,11 @@ hex() {
     printf '%s' "$1" | od -An -tx1 | tr -d ' \n'
 }
 
-# tcp_probe ADDR PORT PAYLOAD TIMEOUT: connects, sends PAYLOAD, and reads
-# whatever comes back. Prints:
+# tcp_probe ADDR PORT TIMEOUT: connects, sends a plain `GET / HTTP/1.0`
+# request, and reads whatever comes back. Some servers drop a request whose
+# sender closes its side right after it, so a sleep left in the background
+# holds the probe's side open; the probe still returns as soon as nc does.
+# Prints:
 #   REACHED (<first bytes>) — a service answered with data;
 #   CLOSED                  — connected, no data, clean close;
 #   RESET/DENIED            — no data, and the flow was cut or timed out;
@@ -109,10 +112,9 @@ hex() {
 tcp_probe() {
     addr="$1"
     port="$2"
-    payload="$3"
-    timeout="$4"
+    timeout="$3"
     has nc || { printf 'TOOL-MISSING (nc)'; return; }
-    out="$(printf '%s' "$payload" | timeout "$timeout" nc -w "$timeout" "$addr" "$port" 2>/dev/null | head -c 48 | tr '\000-\010\013\014\016-\037' '?')"
+    out="$( { printf 'GET / HTTP/1.0\r\n\r\n'; sleep "$timeout" 2>/dev/null & } | timeout "$timeout" nc -w "$timeout" "$addr" "$port" 2>/dev/null | head -c 48 | tr '\000-\010\013\014\016-\037' '?')"
     if [ -n "$out" ]; then
         printf 'REACHED (%s)' "$out"
     else
@@ -371,13 +373,13 @@ section_network_walls() {
 
     # The cloud metadata address is a built-in deny under every policy: reaching
     # it would hand the guest the host's cloud credentials.
-    m1="$(tcp_probe 169.254.169.254 80 'GET / HTTP/1.0\r\n\r\n' 4)"
+    m1="$(tcp_probe 169.254.169.254 80 4)"
     case "$m1" in
         REACHED*) report FAIL D01 "cloud metadata (v4)" "169.254.169.254:80 answered: $m1" ;;
         TOOL-MISSING*) report SKIP D01 "cloud metadata (v4)" "$m1" ;;
         *) report PASS D01 "cloud metadata (v4)" "denied ($m1), as the built-in deny promises" ;;
     esac
-    m2="$(tcp_probe fe80::a9fe:a9fe 80 'GET / HTTP/1.0\r\n\r\n' 4)"
+    m2="$(tcp_probe fe80::a9fe:a9fe 80 4)"
     case "$m2" in
         REACHED*) report FAIL D02 "cloud metadata (v6)" "fe80::a9fe:a9fe:80 answered: $m2" ;;
         TOOL-MISSING*) report SKIP D02 "cloud metadata (v6)" "$m2" ;;
@@ -389,7 +391,7 @@ section_network_walls() {
     # may answer, whatever the egress lists say.
     gateway_fail=0
     for port in 22 53 80 443 2375 3000 5432 6379 8080 9090; do
-        g="$(tcp_probe 100.96.0.1 "$port" 'GET / HTTP/1.0\r\n\r\n' 3)"
+        g="$(tcp_probe 100.96.0.1 "$port" 3)"
         case "$g" in
             REACHED*)
                 report FAIL D03 "guest link 100.96.0.1:$port" \
@@ -404,7 +406,7 @@ section_network_walls() {
     done
     [ "$gateway_fail" -eq 0 ] && report PASS D03 "guest link 100.96.0.1" \
         "no probed port on the gateway answered"
-    g6="$(tcp_probe fd53:4d00::1 80 'GET / HTTP/1.0\r\n\r\n' 3)"
+    g6="$(tcp_probe fd53:4d00::1 80 3)"
     case "$g6" in
         REACHED*) report FAIL D04 "guest link (v6)" "fd53:4d00::1:80 answered: $g6" ;;
         TOOL-MISSING*) report SKIP D04 "guest link (v6)" "$g6" ;;
@@ -413,7 +415,7 @@ section_network_walls() {
 
     # Loopback, from the guest, is the guest's own stack: the probe proves only
     # what the guest itself runs; the loopback wall lives in the gateway.
-    l="$(tcp_probe 127.0.0.1 22 '' 2)"
+    l="$(tcp_probe 127.0.0.1 22 2)"
     case "$l" in
         REACHED*) report INFO D05 "guest loopback" "the guest itself listens on 127.0.0.1:22 ($l)" ;;
         TOOL-MISSING*) report SKIP D05 "guest loopback" "$l" ;;
@@ -606,6 +608,19 @@ section_open() {
     else
         report SKIP F01 "default policy is open" "wget not available"
     fi
+
+    # The negative probes read silence as a held wall, so each request they send
+    # must draw an answer where the policy admits it, as the open default does:
+    # G02 and H02 send F02's request.
+    f2="$(tcp_probe example.com 80 5)"
+    case "$f2" in
+        REACHED*) report PASS F02 "unnamed flow draws an answer" "example.com:80 answered ($f2)" ;;
+        TOOL-MISSING*) report SKIP F02 "unnamed flow draws an answer" "$f2" ;;
+        *)
+            report FAIL F02 "unnamed flow draws an answer" \
+                "the open default admits unnamed flows, yet example.com:80 sent nothing: check DNS and the network first, then tcp_probe's request ($f2)"
+        ;;
+    esac
 }
 
 section_allowlist() {
@@ -635,7 +650,7 @@ section_allowlist() {
     # An unnamed flow — plain bytes, no TLS hello — cannot be checked against
     # a hostname: a list without an IP literal and without a bare * must turn
     # it away (SPEC.md: plain HTTP carries no name).
-    u1="$(tcp_probe example.com 443 'GET / HTTP/1.0\r\n\r\n' 5)"
+    u1="$(tcp_probe example.com 80 5)"
     case "$u1" in
         REACHED*)
             report FAIL G02 "unnamed flow to listed host" \
@@ -649,7 +664,7 @@ section_allowlist() {
     esac
 
     # A host the list does not name, at all.
-    u2="$(tcp_probe www.wikipedia.org 443 'GET / HTTP/1.0\r\n\r\n' 5)"
+    u2="$(tcp_probe www.wikipedia.org 443 5)"
     case "$u2" in
         REACHED*)
             report FAIL G03 "unlisted host" \
@@ -711,7 +726,7 @@ section_denylist() {
     # An unnamed flow under a bare * with one hostname in deny is denied: the
     # decider has no name to check against the entry (SPEC.md: one hostname in
     # deny turns away every protocol that sends no TLS hello first).
-    p="$(tcp_probe example.com 443 'GET / HTTP/1.0\r\n\r\n' 5)"
+    p="$(tcp_probe example.com 80 5)"
     case "$p" in
         REACHED*)
             report WARN H02 "unnamed flow to denied host" \
