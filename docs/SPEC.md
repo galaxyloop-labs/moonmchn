@@ -101,7 +101,7 @@ Detection reports host capabilities, not a verified guest graphics stack. Linux
 GPU graphics still needs virglrenderer and Vulkan drivers; CUDA needs the NVIDIA
 CUDA driver library and the guest shim. smolvm 1.20.2 CUDA remoting is experimental
 Driver-API support, not general CUDA Runtime/PyTorch support. Also, the Rust SDK
-1.29.1 retains `resources.cuda` and `resources.gpu_vram_mib` in `MachineConfig`
+1.36.1 retains `resources.cuda` and `resources.gpu_vram_mib` in `MachineConfig`
 but does not currently forward them as `--cuda` and `--gpu-vram` during local
 creation. Detection and serialization do not fix these upstream launch
 limitations; both are marked `FIXME` in the `moonmchn-smolmachines` adapter.
@@ -317,7 +317,7 @@ digest, with networking on, on virtio-net. The adapter's `start` creates the mac
 through the SDK, then starts it through the engine's own
 `machine start --name <name> --egress-interceptor 127.0.0.1:<port> --mediated-egress`,
 with the token in the engine's environment, `SMOLVM_INTERCEPTOR_TOKEN`, and nowhere in
-its arguments: SDK 1.32.2 cannot pass that flag (smol-machines/smol#314). Its
+its arguments: SDK 1.36.1 cannot pass that flag (smol-machines/smol#314). Its
 `Gateway` decodes the engine's request, the preamble (see [Egress](#egress)).
 `moonmchn_smolmachines::session(name, command, tty)`
 returns the engine client's command line for an `exec` or `shell` session,
@@ -898,7 +898,7 @@ default, so `alpha` and `Alpha` would share one record.
 
 ### Engine
 
-The daemon drives machines through smolmachines 1.32.2. Unless a compatible `smolvm`
+The daemon drives machines through smolmachines 1.36.1. Unless a compatible `smolvm`
 is installed, on `PATH` or as `~/.local/bin/smolvm` or `~/.smolvm/smolvm`, the SDK
 downloads its pinned, checksum-verified engine (about 37 MiB) on the first
 `mchn start`, into its cache: `$SMOLMACHINES_CACHE_DIR`, else
