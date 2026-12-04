@@ -1,4 +1,4 @@
-//! The daemon's registry of machines: it starts, stops and reports on machines.
+//! The daemon's registry of machines: it starts, stops, deletes and reports on machines.
 //!
 //! # Four sources of state
 //!
@@ -13,8 +13,8 @@
 //!   machine's marker is removed. Each boot receives its token and the daemon's bound loopback
 //!   port.
 //! - **In-flight claims, in memory.** A map from a name to what an operation is doing to that
-//!   machine right now (`Starting` or `Stopping`). It dies with the daemon, so a crash can never
-//!   leave a name stuck as busy.
+//!   machine right now (`Starting`, `Stopping` or `Deleting`). It dies with the daemon, so a
+//!   crash can never leave a name stuck as busy.
 //! - **The engine.** Whether a machine is running, booting or dead comes from the engine
 //!   (`Machine::attach`, then `Machine::status`). Markers and claims record what Moon MCHN
 //!   did; the engine has the final word on what exists.
@@ -29,17 +29,17 @@
 //!   `.await`. The only I/O under it is in `close`, which reads the directory and each record
 //!   in it.
 //! - The claim, an entry in that map, is what serializes operations on one name. Operations on
-//!   different names run in parallel. `start`, `stop` and `resolve` on a claimed name fail at
-//!   once with `MachineBusy`, and `status` and `list` report the claim's state.
+//!   different names run in parallel. `start`, `stop`, `delete` and `resolve` on a claimed name
+//!   fail at once with `MachineBusy`, and `status` and `list` report the claim's state.
 //! - `close` decides whether the daemon may shut down. An unforced close with machines running
-//!   changes nothing. Otherwise it closes admission: every later `start` or `stop` fails with
-//!   `DaemonStopping`.
+//!   changes nothing. Otherwise it closes admission: every later `start`, `stop` or `delete`
+//!   fails with `DaemonStopping`.
 //! - The lock on `daemon.pid`, taken by `instance::claim`, keeps every other daemon out of the
-//!   state directory. The registry owns it, and the blocking closures of `start`, `stop` and
-//!   `stop_all`, the ones that write and remove markers, each hold a clone until they end. The
-//!   teardown may give up on such a closure, and the daemon then returns while it still runs,
-//!   so the lock stays held until the last of them ends: no other daemon can claim the
-//!   directory while a marker in it may still change.
+//!   state directory. The registry owns it, and the blocking closures of `start`, `stop`,
+//!   `delete` and `stop_all`, the ones that write and remove markers, each hold a clone until
+//!   they end. The teardown may give up on such a closure, and the daemon then returns while it
+//!   still runs, so the lock stays held until the last of them ends: no other daemon can claim
+//!   the directory while a marker in it may still change.
 //!
 //! # Who may remove a marker
 //!
@@ -51,6 +51,8 @@
 //!   engine delete it or report `MachineNotFound`.
 //! - `stop`, through `destroy`, once the engine deleted the machine or reported
 //!   `MachineNotFound`.
+//! - `delete`, on the same two outcomes as `stop`. It never reads the marker's content, so it
+//!   clears a record nothing else can read.
 //! - `stop_all`, at the daemon's teardown, on the same two outcomes as `stop`. A machine still
 //!   in flight gets no stop and keeps its marker, and so does a machine whose stop has not
 //!   returned by the deadline.
@@ -60,12 +62,13 @@
 //!
 //! # Announcements
 //!
-//! `stop` and `stop_all` tell everyone in a machine that it is stopping now, and why, before
-//! they stop it: `broadcast` writes the message to every terminal in the guest through
-//! `Machine::exec`, then hangs up every session, so each one ends with an exit status before
-//! the machine disappears. It is best effort: `Machine::exec` gives up on it after
-//! `ANNOUNCE_TIMEOUT`, its result is dropped, and a machine that cannot hear it stops all the
-//! same. A daemon killed outright announces nothing, so silence means a malfunction.
+//! `stop`, `stop_all` and a forced `delete` tell everyone in a machine that it is stopping now,
+//! and why, before the engine stops or deletes it: `broadcast` writes the message to every
+//! terminal in the guest through `Machine::exec`, then hangs up every session, so each one ends
+//! with an exit status before the machine disappears. It is best effort: `Machine::exec` gives
+//! up on it after `ANNOUNCE_TIMEOUT`, its result is dropped, and a machine that cannot hear it
+//! stops all the same. A daemon killed outright announces nothing, so silence means a
+//! malfunction.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -78,7 +81,7 @@ use std::time::Duration;
 use tokio::task;
 
 use crate::config::EgressEndpoint;
-use crate::daemon::api::{MachineStart, MachineStatus, MachineStop};
+use crate::daemon::api::{MachineDelete, MachineStart, MachineStatus, MachineStop};
 use crate::daemon::egress;
 use crate::image::Image;
 use crate::machine::{self, Engine, GUEST_SHELL, Machine, State};
@@ -119,7 +122,7 @@ struct Claims {
     /// Set by `close` when the daemon is about to shut down. From then on, `claim` refuses
     /// every name with `DaemonStopping`. Nothing ever clears it.
     closed: bool,
-    /// Machines that are currently being started or stopped, and which of the two.
+    /// Machines that are currently being started, stopped or deleted, and which of the three.
     names: HashMap<String, State>,
 }
 
@@ -134,8 +137,8 @@ fn claims(inflight: &Mutex<Claims>) -> MutexGuard<'_, Claims> {
     inflight.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A claim on a machine that is currently being started or stopped: while it lives, the
-/// machine's name is in flight.
+/// A claim on a machine that is currently being started, stopped or deleted: while it lives,
+/// the machine's name is in flight.
 ///
 /// An RAII guard: `Machines::claim` creates it, and dropping it releases the name on every way
 /// out of the owning scope, a panic included. So an operation that fails or panics can never
@@ -197,8 +200,8 @@ pub(super) struct Machines {
     /// file per machine, named after the machine.
     dir: PathBuf,
 
-    /// Machines that are currently being started or stopped, and which of the two, with the
-    /// flag that closes admission when the daemon shuts down.
+    /// Machines that are currently being started, stopped or deleted, and which of the three,
+    /// with the flag that closes admission when the daemon shuts down.
     ///
     /// One lock covers every name. Almost every use is a single hash operation (measured at 9
     /// to 40 ns) against about 20 µs for a whole request under load, so requests do not queue
@@ -211,9 +214,10 @@ pub(super) struct Machines {
     /// of the state directory.
     ///
     /// The registry owns it so it can hand a clone to each worker it spawns. Every worker that
-    /// may write or remove a marker, the blocking closures of `start`, `stop` and `stop_all`,
-    /// holds one until it ends, so the lock outlives the daemon for as long as such a worker
-    /// runs: the teardown may give up on one, and the daemon then returns while it still runs.
+    /// may write or remove a marker, the blocking closures of `start`, `stop`, `delete` and
+    /// `stop_all`, holds one until it ends, so the lock outlives the daemon for as long as such
+    /// a worker runs: the teardown may give up on one, and the daemon then returns while it
+    /// still runs.
     /// `Arc` shares ownership of the one `File` among its clones: the file closes, and the lock
     /// with it, when the last clone drops.
     lock: Arc<File>,
@@ -430,6 +434,69 @@ impl Machines {
         .await
     }
 
+    /// Deletes a machine with its disk and removes its marker, or reports it not found.
+    ///
+    /// - `Deleted`: the engine deleted the machine, or reported it already gone
+    ///   (`MachineNotFound`), and its marker is removed with its token.
+    /// - `NotFound`: Moon MCHN owns no machine under this name: there is no marker.
+    /// - Errors: `InvalidMachineName`; `MachineBusy` when another operation holds the name;
+    ///   `MachineRunning` when, without `force`, the engine reports the machine running,
+    ///   starting or paused; filesystem and engine errors otherwise. An engine error keeps the
+    ///   marker, because the machine may still exist, so a later `delete` can find it again.
+    ///
+    /// Without `force` the engine is asked for the machine's state under the name's claim, so
+    /// no `start` slips in between. With `force` it is not asked, and everyone in the machine
+    /// is told before it goes, with `mchn delete <name>` as the reason; an unforced delete has
+    /// no one to tell. `delete` never reads the marker's content, so it clears a record nothing
+    /// else can read.
+    pub(super) async fn delete<E: Engine>(
+        &self,
+        name: String,
+        force: bool,
+    ) -> Result<MachineDelete> {
+        // Validate before claiming, so an invalid name never enters the in-flight map.
+        let marker = machine_marker(&self.dir, &name)?;
+        // Claim the name for the whole operation, as `stop` does. Meanwhile `status` and `list`
+        // show the machine `deleting`, and every other operation on it fails with that state.
+        let _claim = self.claim(&name, State::Deleting)?;
+
+        // Keep the daemon's lock and its egress state alive, as in `start`.
+        let lock = Arc::clone(&self.lock);
+        let egress = Arc::clone(&self.egress);
+
+        // Engine calls and file I/O block, so the rest runs on the blocking pool.
+        blocking(move || {
+            // Holds the daemon's lock while this closure runs, as in `start`.
+            let _lock = lock;
+
+            // Checked under the claim: `start` claims a name before it writes the marker, so a
+            // check made before claiming could miss a machine that is about to boot.
+            if !marker_exists(&marker)? {
+                return Ok(MachineDelete::NotFound);
+            }
+
+            let machine = E::Machine::attach(&name)?;
+
+            // A forced delete never asks the engine, so a machine it cannot report can still be
+            // deleted, and it tells everyone inside first, as `stop` does. An unforced one asks
+            // under the claim, so no `start` slips in between, and has no one to tell once the
+            // machine is not live.
+            if force {
+                drop(machine.exec(
+                    &broadcast(&name, &format!("mchn delete {name}")),
+                    ANNOUNCE_TIMEOUT,
+                ));
+            } else if machine.status()?.is_live() {
+                return Err(Error::MachineRunning { name });
+            }
+
+            destroy(machine, &marker, &egress, &name)?;
+
+            Ok(MachineDelete::Deleted)
+        })
+        .await
+    }
+
     /// Lists every machine Moon MCHN owns, sorted by name.
     ///
     /// - A name in flight reports its claim's state with no pid, as in `status`.
@@ -632,9 +699,9 @@ impl Machines {
     /// # Errors
     ///
     /// Returns [`Error::InvalidMachineName`] when the name is invalid; [`Error::MachineBusy`]
-    /// with the claim's state while a start or a stop holds the name; [`Error::MachineNotFound`]
-    /// when no marker exists; [`Error::MachineStopped`] when the record says `off`;
-    /// [`Error::Io`] when the marker cannot be checked.
+    /// with the claim's state while a start, a stop or a delete holds the name;
+    /// [`Error::MachineNotFound`] when no marker exists; [`Error::MachineStopped`] when the
+    /// record says `off`; [`Error::Io`] when the marker cannot be checked.
     pub(super) fn resolve(&self, name: String) -> Result<()> {
         // Validate the name and build the marker path. An invalid name stops here, before it
         // touches the map or the filesystem.
@@ -804,8 +871,9 @@ fn start_existing<E: Engine>(
             reuse(&machine, status, name, marker, &spec)
         }
         // The engine is stopping the machine: it is neither usable nor gone yet. Refuse, and
-        // let the caller retry once the stop has finished.
-        State::Stopping => Err(Error::MachineBusy {
+        // let the caller retry once the stop has finished. The engine never reports
+        // `Deleting`, a claim's state, so that arm only keeps the match whole.
+        State::Stopping | State::Deleting => Err(Error::MachineBusy {
             name: name.to_string(),
             state: status.state,
         }),
@@ -875,7 +943,7 @@ fn reuse<M: Machine>(
 /// confirmation that a machine is gone, which makes the marker stale.
 ///
 /// Any other error returns before the marker is touched: the machine may still exist, and the
-/// marker is how a later `stop` finds it.
+/// marker is how a later `stop` or `delete` finds it.
 fn destroy<M: Machine>(
     machine: M,
     marker: &Path,

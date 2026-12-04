@@ -52,6 +52,14 @@ pub(crate) enum MachineCommand {
         /// The machine's name
         name: String,
     },
+    /// Delete a machine and its disk
+    Delete {
+        /// The machine's name
+        name: String,
+        /// Delete it even while it runs; everyone inside is told first
+        #[arg(long)]
+        force: bool,
+    },
     /// Show a machine's state; --extended adds its configuration
     Status {
         /// The machine's name
@@ -283,6 +291,26 @@ mod tests {
     fn machine_exec_requires_a_command_after_double_dash() {
         assert!(Cli::try_parse_from(["mchn", "exec", "x"]).is_err());
         assert!(Cli::try_parse_from(["mchn", "exec", "x", "true"]).is_err());
+    }
+
+    #[test]
+    fn parses_machine_delete() {
+        let cli = Cli::try_parse_from(["mchn", "delete", "x"]).unwrap();
+
+        assert!(matches!(
+            cli.command,
+            Command::Machine(MachineCommand::Delete { name, force: false }) if name == "x"
+        ));
+    }
+
+    #[test]
+    fn parses_machine_delete_with_force() {
+        let cli = Cli::try_parse_from(["mchn", "delete", "x", "--force"]).unwrap();
+
+        assert!(matches!(
+            cli.command,
+            Command::Machine(MachineCommand::Delete { name, force: true }) if name == "x"
+        ));
     }
 
     #[test]

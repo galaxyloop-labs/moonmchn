@@ -193,6 +193,9 @@ impl Machine for FakeMachine {
             "ghost" => State::Unknown,
             "wreck" | "dead" => State::Failed,
             "frozen" => State::Paused,
+            // Powered off with its disk kept. Each test takes a name of its own, such as
+            // `dormant-delete`, since the calls it checks are logged by name.
+            name if name.starts_with("dormant") => State::Stopped,
             _ => State::Running,
         };
         // Only a running machine has a process.

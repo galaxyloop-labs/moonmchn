@@ -31,6 +31,14 @@ pub enum Request {
         /// The name of the machine to stop.
         name: String,
     },
+    /// Request the deletion of a machine and its disk.
+    MachineDelete {
+        /// The name of the machine to delete.
+        name: String,
+        /// Whether to delete a machine that is running, starting or paused.
+        #[serde(default)]
+        force: bool,
+    },
     /// Request the status of a machine.
     MachineStatus {
         /// The name of the machine to get the status of.
@@ -85,6 +93,16 @@ pub enum MachineStop {
     Stopped,
     /// The machine was not running.
     NotRunning,
+}
+
+/// Machine delete reply from the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineDelete {
+    /// The machine was deleted with its disk.
+    Deleted,
+    /// No machine was found under the name.
+    NotFound,
 }
 
 /// Machine status reply from the daemon.
@@ -206,6 +224,23 @@ mod tests {
             machine_stop
         );
 
+        let machine_delete = Request::MachineDelete {
+            name: "x".to_string(),
+            force: false,
+        };
+        let line = serde_json::to_string(&machine_delete).unwrap();
+
+        assert_eq!(line, r#"{"machine_delete":{"name":"x","force":false}}"#);
+        assert_eq!(
+            serde_json::from_str::<Request>(&line).unwrap(),
+            machine_delete
+        );
+        // A line without `force` asks for an unforced delete.
+        assert_eq!(
+            serde_json::from_str::<Request>(r#"{"machine_delete":{"name":"x"}}"#).unwrap(),
+            machine_delete
+        );
+
         let machine_list = Request::MachineList {};
         let line = serde_json::to_string(&machine_list).unwrap();
 
@@ -239,6 +274,21 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&not_running).unwrap(),
             r#"{"done":"not_running"}"#
+        );
+    }
+
+    #[test]
+    fn machine_delete_outcomes_serialize_as_words() {
+        let deleted = Reply::Done(MachineDelete::Deleted);
+        assert_eq!(
+            serde_json::to_string(&deleted).unwrap(),
+            r#"{"done":"deleted"}"#
+        );
+
+        let not_found = Reply::Done(MachineDelete::NotFound);
+        assert_eq!(
+            serde_json::to_string(&not_found).unwrap(),
+            r#"{"done":"not_found"}"#
         );
     }
 

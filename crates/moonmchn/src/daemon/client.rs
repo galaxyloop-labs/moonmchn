@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::daemon::api::{MachineStart, MachineStatus, MachineStop, Reply, Request, Status};
+use crate::daemon::api::{
+    MachineDelete, MachineStart, MachineStatus, MachineStop, Reply, Request, Status,
+};
 use crate::daemon::instance;
 use crate::machine;
 use crate::{Error, Result};
@@ -134,6 +136,25 @@ impl Client {
         )
     }
 
+    /// Delete a machine and its disk. Without `force`, the daemon refuses a machine that is
+    /// running, starting or paused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DaemonRequest`] if the daemon rejects the request, a running machine
+    /// without `force` included. Returns [`Error::DaemonNotRunning`] if no daemon answers, and
+    /// other errors if the request or its reply fails. The variants of [`Error`] describe each
+    /// case.
+    pub fn machine_delete(&self, name: &str, force: bool) -> Result<MachineDelete> {
+        self.request(
+            &Request::MachineDelete {
+                name: name.to_string(),
+                force,
+            },
+            self.operation_timeout,
+        )
+    }
+
     /// List the machines that the daemon knows about.
     ///
     /// # Errors
@@ -145,7 +166,8 @@ impl Client {
         self.request(&Request::MachineList {}, self.reply_timeout)
     }
 
-    /// Resolve a machine: check that the daemon owns it and that no start or stop holds it.
+    /// Resolve a machine: check that the daemon owns it and that no start, stop or delete holds
+    /// it.
     ///
     /// # Errors
     ///

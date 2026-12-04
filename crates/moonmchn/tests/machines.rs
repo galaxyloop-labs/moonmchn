@@ -13,7 +13,9 @@
 )]
 
 use moonmchn::config::{Egress, EgressEndpoint, Mount, Pattern, Resources};
-use moonmchn::daemon::api::{MachineStart, MachineStatus, MachineStop, Reply, Request};
+use moonmchn::daemon::api::{
+    MachineDelete, MachineStart, MachineStatus, MachineStop, Reply, Request,
+};
 use moonmchn::daemon::client::Client;
 use moonmchn::image::{Digest, Image};
 use moonmchn::machine::{ImageSpec, Spec, State, Status};
@@ -771,6 +773,133 @@ fn a_corrupt_record_fails_status_but_not_stop() {
 }
 
 #[test]
+fn delete_removes_a_stopped_machine() {
+    let (dir, client) = daemon();
+    write_marker(dir.path(), "dormant-delete");
+
+    let deleted = client.machine_delete("dormant-delete", false).unwrap();
+
+    assert_eq!(deleted, MachineDelete::Deleted);
+    assert!(!common::marker(dir.path(), "dormant-delete").exists());
+    assert_eq!(common::calls("dormant-delete"), ["delete"]);
+    // A second delete finds no marker: there is nothing left to delete.
+    assert_eq!(
+        client.machine_delete("dormant-delete", false).unwrap(),
+        MachineDelete::NotFound
+    );
+}
+
+#[test]
+fn delete_refuses_a_running_machine() {
+    let (dir, client) = daemon();
+    client.machine_start("busy", spec()).unwrap();
+
+    assert_eq!(
+        error_message(client.machine_delete("busy", false)),
+        "machine busy is running; run `mchn stop busy` first, or pass `--force`"
+    );
+    assert_eq!(spec_in(dir.path(), "busy"), pinned());
+    assert!(!common::calls("busy").contains(&"delete"));
+}
+
+#[test]
+fn a_forced_delete_announces_then_deletes() {
+    let (dir, client) = daemon();
+    client.machine_start("doomed", spec()).unwrap();
+
+    let deleted = client.machine_delete("doomed", true).unwrap();
+
+    assert_eq!(deleted, MachineDelete::Deleted);
+    common::assert_announced("doomed", "mchn delete doomed");
+    assert!(!common::marker(dir.path(), "doomed").exists());
+}
+
+#[test]
+fn a_forced_delete_never_asks_the_engine() {
+    let (dir, client) = daemon();
+    // The fake fails to report `flaky`, so a delete that asked for its state would fail.
+    write_marker(dir.path(), "flaky");
+
+    assert_eq!(
+        client.machine_delete("flaky", true).unwrap(),
+        MachineDelete::Deleted
+    );
+    assert!(!common::marker(dir.path(), "flaky").exists());
+}
+
+#[test]
+fn delete_clears_a_record_that_does_not_parse() {
+    let (dir, client) = daemon();
+    write_marker(dir.path(), "dormant-odd");
+    fs::write(common::marker(dir.path(), "dormant-odd"), "cpus = [").unwrap();
+
+    // `delete` never reads the record, so one that nothing can read cannot block it.
+    assert_eq!(
+        client.machine_delete("dormant-odd", false).unwrap(),
+        MachineDelete::Deleted
+    );
+    assert!(!common::marker(dir.path(), "dormant-odd").exists());
+}
+
+#[test]
+fn deleting_a_machine_the_engine_lost_clears_the_record() {
+    let (dir, client) = daemon();
+    // The fake's engine has lost `ghost`: it reports it unknown, and its `delete` fails with
+    // `MachineNotFound`.
+    write_marker(dir.path(), "ghost");
+
+    let deleted = client.machine_delete("ghost", false).unwrap();
+
+    assert_eq!(deleted, MachineDelete::Deleted);
+    assert!(!common::marker(dir.path(), "ghost").exists());
+}
+
+#[test]
+fn a_failed_delete_keeps_the_record() {
+    let (dir, client) = daemon();
+    client.machine_start("stubborn", spec()).unwrap();
+
+    assert_eq!(
+        error_message(client.machine_delete("stubborn", true)),
+        "the engine failed: stubborn"
+    );
+    // The machine may still exist, so its marker stays for a later delete to find.
+    assert_eq!(spec_in(dir.path(), "stubborn"), pinned());
+}
+
+#[test]
+fn delete_during_a_boot_is_refused() {
+    let (dir, client) = daemon();
+    let other = Client::new(dir.path().to_path_buf());
+    let boot = thread::spawn(move || other.machine_start("slow", spec()));
+    // The fake boots `slow` in 200 ms, so 50 ms in, the boot is still in flight.
+    thread::sleep(Duration::from_millis(50));
+
+    // Forced, so the engine is never asked: only the claim can refuse it.
+    assert_eq!(
+        error_message(client.machine_delete("slow", true)),
+        "machine slow is starting"
+    );
+
+    let started = boot.join().unwrap().unwrap();
+    assert_eq!(started, MachineStart::Started(running("slow")));
+}
+
+#[test]
+fn delete_rejects_invalid_names() {
+    let (_dir, client) = daemon();
+
+    let message = error_message(client.machine_delete("../x", false));
+
+    // The text is `stop_rejects_invalid_names`'s to pin; a delete that joined the path before
+    // validating the name would answer `not_found`.
+    assert!(
+        message.starts_with(r#"invalid machine name "../x""#),
+        "{message}"
+    );
+}
+
+#[test]
 fn list_is_empty_without_machines() {
     let (_dir, client) = daemon();
 
@@ -895,6 +1024,32 @@ fn resolve_during_a_stop_is_refused() {
 
     // The hung stop keeps the daemon's lock, so `Client::shutdown` would wait 5 minutes for
     // it. The test shuts the daemon down by hand instead, and joins it.
+    force_shutdown(dir.path());
+    let (result, _) = daemon.join().unwrap();
+    result.unwrap();
+}
+
+#[test]
+fn resolve_during_a_delete_is_refused() {
+    // The delete below never ends, so the teardown gives up on it after 200 ms.
+    let (dir, client, daemon) = daemon_with_teardown(Duration::from_millis(200));
+    write_marker(dir.path(), "hung");
+    let other = Client::new(dir.path().to_path_buf());
+    // Unforced, so the delete asks the engine for the machine's state, and the fake never
+    // answers about `hung`. The thread is never joined: it ends when the daemon closes the
+    // connection.
+    thread::spawn(move || other.machine_delete("hung", false));
+    // 50 ms in, the delete holds the name.
+    thread::sleep(Duration::from_millis(50));
+
+    // A delete reads as `deleting` to every other operation; a claim as `stopping` would hide
+    // what is happening to the machine.
+    assert_eq!(
+        error_message(client.machine_resolve("hung")),
+        "machine hung is deleting"
+    );
+
+    // The hung delete keeps the daemon's lock, as the hung stop above does.
     force_shutdown(dir.path());
     let (result, _) = daemon.join().unwrap();
     result.unwrap();
