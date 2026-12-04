@@ -62,7 +62,7 @@ const BOOT_BINARY_ENV: &str = "SMOLVM_BOOT_BINARY";
 /// (ghcr.io answers `DENIED: denied`), so `hide_docker_logins` sets it to `NO_DOCKER_LOGINS`,
 /// and private images take their credentials from the engine's own registries file.
 ///
-/// shortcut: relies on smolvm 1.32.4 taking any existing path here and treating an unreadable
+/// shortcut: relies on smolvm 1.36.1 taking any existing path here and treating an unreadable
 /// `config.json` as no login, recheck on every `smolmachines` bump.
 const DOCKER_CONFIG_ENV: &str = "DOCKER_CONFIG";
 
@@ -116,37 +116,38 @@ const OVERLAY_FLAG: &str = "--overlay";
 
 /// The CPU count of a machine created without one.
 ///
-/// shortcut: smolvm 1.32.4's default, from `smolvm machine create --help`, recheck on every
+/// shortcut: smolvm 1.36.1's default, from `smolvm machine create --help`, recheck on every
 /// `smolmachines` bump.
 const DEFAULT_CPUS: u8 = 4;
 
 /// The memory of a machine created without a size, in MiB.
 ///
-/// shortcut: smolvm 1.32.4's default, from `smolvm machine create --help`, recheck on every
-/// `smolmachines` bump.
+/// shortcut: smolvm 1.32.4's default. Since smolvm 1.35.0 a new machine gets half the host's
+/// RAM, at most 8192 MiB, so this holds only on hosts with 16 GiB or more; it goes once
+/// `config.toml` requires `memory`.
 const DEFAULT_MEMORY: u32 = 8192;
 
 /// The size of a storage disk created without one: the engine reports it as `null`.
 ///
-/// shortcut: smolvm 1.32.4's default, recheck on every `smolmachines` bump.
+/// shortcut: smolvm 1.36.1's default, recheck on every `smolmachines` bump.
 const DEFAULT_STORAGE_SIZE: ByteSize =
     ByteSize::checked_from_gib(20).expect("20 GiB fits in a u64 byte count");
 
 /// The size of an overlay disk created without one: the engine reports it as `null`.
 ///
-/// shortcut: smolvm 1.32.4's default, recheck on every `smolmachines` bump.
+/// shortcut: smolvm 1.36.1's default, recheck on every `smolmachines` bump.
 const DEFAULT_OVERLAY_SIZE: ByteSize =
     ByteSize::checked_from_gib(10).expect("10 GiB fits in a u64 byte count");
 
 /// The file of a machine's storage disk, in its data directory.
 ///
-/// shortcut: smolvm 1.32.4's name, from its `src/data/storage.rs`, rechecked on every
+/// shortcut: smolvm 1.36.1's name, from its `src/data/storage.rs`, rechecked on every
 /// `smolmachines` bump.
 const STORAGE_DISK_FILE: &str = "storage.raw";
 
 /// The file of a machine's overlay disk, in its data directory.
 ///
-/// shortcut: smolvm 1.32.4's name, from its `src/data/storage.rs`, rechecked on every
+/// shortcut: smolvm 1.36.1's name, from its `src/data/storage.rs`, rechecked on every
 /// `smolmachines` bump.
 const OVERLAY_DISK_FILE: &str = "overlay.raw";
 
@@ -352,7 +353,7 @@ fn confirms_absence(name: &str, message: &str) -> bool {
 
 /// Boots a created machine with its gateway bound to the decider, waiting for the guest agent.
 ///
-/// ponytail: SDK 1.32.2 cannot pass `--mediated-egress` (smol-machines/smol#314). Like
+/// ponytail: SDK 1.36.1 cannot pass `--mediated-egress` (smol-machines/smol#314). Like
 /// `session`, run the engine's CLI directly until `start_with_interceptor` carries the flag.
 /// Its errors are the SDK's, as that method's are, so the swap changes only the call in `start`.
 fn start_mediated(name: &str, binding: &EgressEndpoint) -> smolmachines::Result<()> {
@@ -587,7 +588,7 @@ fn has_disks(data_dir: &Path) -> bool {
 /// as the guest user, with an engine-side deadline of `timeout`. Each element of `command`
 /// stays one argument, after the end of the client's options.
 ///
-/// shortcut: written by hand for smolvm 1.32.4's `machine exec`, so a changed flag fails
+/// shortcut: written by hand for smolvm 1.36.1's `machine exec`, so a changed flag fails
 /// silently; on every `smolmachines` bump, stop a machine with a shell open and see the
 /// broadcast.
 #[must_use]
@@ -882,7 +883,7 @@ mod tests {
             assert!(!has_disks(dir.path()), "{kept} alone");
         }
 
-        // No directory at all, as for a machine created and never booted.
+        // No directory at all, as after the engine's cache directory was cleared.
         assert!(!has_disks(&both.path().join("missing")));
     }
 

@@ -149,7 +149,7 @@ impl Image {
     /// An image is local when it starts with `/`, `./` or `../`, is `-`, or ends in `.tar`,
     /// `.tar.gz` or `.tgz`. Only the string counts: the path need not exist.
     ///
-    /// The rule mirrors the one `smolvm --help` states in smolvm 1.29.1, so Moon MCHN and the
+    /// The rule mirrors the one `smolvm --help` states in smolvm 1.36.1, so Moon MCHN and the
     /// engine agree on which images are archives. A suffix that a later smolvm adds stays a
     /// registry reference until it is added here.
     ///
