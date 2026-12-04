@@ -485,13 +485,15 @@ closes.
 | `{"shutdown":{"force":true}}` | `{"done":null}`, then the daemon stops every machine and exits |
 | `{"machine_start":{"name":"x","spec":{…,"egress":{"allow":["*"],"deny":[]}}}}` | `{"done":{"started":{"name":"x","state":"running","pid":4242}}}`, or `already_running` in place of `started` |
 | `{"machine_stop":{"name":"x"}}` | `{"done":"stopped"}` or `{"done":"not_running"}` |
+| `{"machine_delete":{"name":"x","force":false}}` | `{"done":"deleted"}` or `{"done":"not_found"}` |
 | `{"machine_status":{"name":"x"}}` | `{"done":{"status":{"name":"x","state":"running","pid":4242},"marker":{"image":{"name":"…","digest":"sha256:…"},…}}}`: `marker` holds the spec from the machine's marker, never its token |
 | `{"machine_list":{}}` | `{"done":[{"name":"x","state":"running","pid":4242}]}` |
 | `{"machine_resolve":{"name":"x"}}` | `{"done":null}`, or `{"error":{"message":"machine x not found"}}`, or `machine x is starting` |
 | any other line | `{"error":{"message":"invalid request: …"}}` |
 
-`{"shutdown":{}}` means `"force":false`. A request that fails gets
-`{"error":{"message":"…"}}` with the message the CLI prints after `error: `, such as
+`{"shutdown":{}}` and `{"machine_delete":{"name":"x"}}` mean `"force":false`. A
+request that fails gets `{"error":{"message":"…"}}` with the message the CLI prints
+after `error: `, such as
 `` {"error":{"message":"1 running machine(s); pass `--force` to stop them"}} ``.
 `machine_start` carries the machine's spec, built from `config.toml`, so a request
 may hold up to 64 KiB.
@@ -511,11 +513,11 @@ daemon the same way:
 1. It stops accepting connections. A client that connects now waits, and fails once
    the daemon exits.
 2. It waits for the requests it accepted earlier, boots in progress included. Among
-   them, `mchn start` and `mchn stop` fail with `the daemon is stopping`,
-   while the others answer as usual. A client that stops reading its reply is
-   dropped after 5 seconds, so it cannot hold up the teardown. The wait lasts at
-   most 5 minutes: a request still running then, for example one stuck in an
-   engine call, is left behind, and the daemon logs
+   them, `mchn start`, `mchn stop` and `mchn delete` fail with
+   `the daemon is stopping`, while the others answer as usual. A client that stops
+   reading its reply is dropped after 5 seconds, so it cannot hold up the teardown.
+   The wait lasts at most 5 minutes: a request still running then, for example one
+   stuck in an engine call, is left behind, and the daemon logs
    `gave up waiting for <n> request(s) after 300s`.
 3. It stops every machine. Before each stop it announces the stop inside the
    machine, with the reason `the Moon MCHN daemon is stopping`, and ends its
@@ -523,9 +525,10 @@ daemon the same way:
    `stopped machine <name>` or `failed to stop machine <name>: <error>` to its log
    for each, or `failed to list machines: <error>` when it cannot read the
    records. The stops are bounded to 5 minutes as well. A machine whose stop has
-   not finished by then, or whose start or stop was still running when step 2 gave
-   up, keeps its record and is logged as
-   `failed to stop machine <name>: machine <name> is stopping` (or `starting`).
+   not finished by then, or whose start, stop or delete was still running when step 2
+   gave up, keeps its record and is logged as
+   `failed to stop machine <name>: machine <name> is stopping` (or `starting`, or
+   `deleting`).
 4. It writes `stopped` to its log and exits.
 
 An unforced `daemon stop` only gets past the refusal with no machines, so
@@ -679,8 +682,8 @@ within the limits below:
 
 ## Machines
 
-The machine commands, `mchn start`, `stop`, `status`, `list`, `exec` and `shell`, run
-on Linux and macOS and need a running daemon; they never start one.
+The machine commands, `mchn start`, `stop`, `delete`, `status`, `list`, `exec` and
+`shell`, run on Linux and macOS and need a running daemon; they never start one.
 
 ### Commands
 
@@ -689,7 +692,11 @@ on Linux and macOS and need a running daemon; they never start one.
 | `mchn start x` | `Machine x started (pid N)`, or `Machine x already running (pid N)` | 0 |
 | `mchn start x --image <image>` | the same, booting that image; see [Images](#images) | 0 |
 | `mchn stop x` | `Machine x stopped`, or `Machine x not running` | 0 |
-| `mchn status x` | `running (pid N)`, `starting`, `stopping`, `paused`, `failed` or `unknown` | 0 |
+| `mchn delete x`, for a machine the engine reports neither running, starting nor paused | `Machine x deleted` | 0 |
+| `mchn delete x`, for an unknown name | `Machine x not found` | 0 |
+| `mchn delete x`, for a running, starting or paused machine | ``error: machine x is running; run `mchn stop x` first, or pass `--force` `` | 1 |
+| `mchn delete x --force` | the stop announcement inside the machine, then `Machine x deleted`; the engine is not asked | 0 |
+| `mchn status x` | `running (pid N)`, `starting`, `stopping`, `deleting`, `paused`, `failed` or `unknown` | 0 |
 | `mchn status --extended x` | the block below | 0 |
 | `mchn list` | one `x  running (pid N)` line per machine, sorted by name; nothing when there are none | 0 |
 | `mchn exec x -- <command>…` | whatever the command prints; see [Sessions](#sessions) | the command's |
@@ -704,7 +711,7 @@ on Linux and macOS and need a running daemon; they never start one.
 | `mchn start x --image ghcr.io/org/private:tag`, a private image | `error: failed to resolve image ghcr.io/org/private:tag: 403 Forbidden from https://ghcr.io/token: …`; see [Images](#images) | 1 |
 | `mchn start x`, for a record the engine cannot report | ``error: the engine cannot report machine x; retry, or run `mchn machine stop x` to discard it`` | 1 |
 | `mchn start x`, running or paused with a different configuration, `[egress]` included, or image | ``error: machine x is running with a different configuration; run `mchn machine stop x` to discard it, then start it again`` | 1 |
-| `mchn start`, `stop`, `exec` or `shell` on `x` while another client starts or stops `x` | `error: machine x is starting`, or `stopping` | 1 |
+| `mchn start`, `stop`, `delete`, `exec` or `shell` on `x` while another client starts, stops or deletes `x` | `error: machine x is starting`, `stopping` or `deleting` | 1 |
 | `mchn exec x` without `--` and a command | clap's usage error | 2 |
 | `mchn exec` or `mchn shell`, when the machine stops during the session | the announcement, then the session ends; see [Lifecycle](#lifecycle) | 129 |
 | `mchn exec` or `mchn shell`, on a record left by a reboot | the engine client's own message, such as `Error: vm not found: x` | the client's |
@@ -814,6 +821,7 @@ command's. `shell` opens a login shell, `sh -l`, with a terminal.
 | `starting` | a `mchn start` is booting it, or the engine reports it booting |
 | `running` | the engine reports it running |
 | `stopping` | a `mchn stop` is destroying it, or the engine reports it stopping |
+| `deleting` | a `mchn delete` is deleting it with its disk; only the daemon reports it, no engine does |
 | `paused` | the engine is saving or holds its execution for a later resume. `mchn start` resumes it when the configuration matches and refuses a different one; `mchn stop` discards it |
 | `failed` | the engine reports it dead: stopped, errored or deleted. `mchn start` deletes it and boots it fresh |
 | `unknown` | the engine gave no usable answer: the machine may be missing, or the engine could not be asked. Nothing acts on it: `mchn start` refuses, and `mchn stop` asks the engine to confirm |
@@ -834,23 +842,26 @@ every machine is: `mchn start` reports the engine's refusal,
 
 Every machine gets its egress token when it boots: the daemon draws it, writes it into
 the record before the engine starts the machine, and answers for it from then on (see
-[Egress](#egress)). A boot that fails removes the record, and `mchn stop` removes it
-once the machine is gone; either way the daemon stops answering for the token.
+[Egress](#egress)). A boot that fails removes the record, and `mchn stop` or
+`mchn delete` removes it once the machine is gone; either way the daemon stops
+answering for the token.
 
-The daemon runs one operation per name at a time. A concurrent `mchn start` or
-`mchn stop` on a name being started or stopped fails at once; it never waits.
+The daemon runs one operation per name at a time. A concurrent `mchn start`,
+`mchn stop` or `mchn delete` on a name being started, stopped or deleted fails at
+once; it never waits.
 Sequential scripts are safe, because the daemon replies only once an operation has
 ended: `mchn stop x && mchn start x` works.
 
 The CLI waits up to 5 seconds for `mchn status` and `mchn list`, and up to 5
-minutes for `mchn start` and `mchn stop`. Each bound applies to sending the
-request and then again to waiting for its reply, so a daemon that stops reading is
-given up on as well. A client that times out, or is
-interrupted, leaves the daemon finishing the operation: the record ends consistent,
-and `mchn status` shows the outcome.
+minutes for `mchn start`, `mchn stop` and `mchn delete`. Each bound applies to
+sending the request and then again to waiting for its reply, so a daemon that stops
+reading is given up on as well. A client that times out, or is interrupted, leaves
+the daemon finishing the operation: the record ends consistent, and `mchn status`
+shows the outcome.
 
-Before every stop, by `mchn stop`, `daemon stop --force` or `SIGTERM`, the daemon
-announces it inside the machine. Every terminal in the guest shows:
+Before every stop, by `mchn stop`, `mchn delete --force`, `daemon stop --force` or
+`SIGTERM`, the daemon announces it inside the machine. Every terminal in the guest
+shows:
 
 ```
 Broadcast message from moonmchn:
@@ -858,7 +869,10 @@ Broadcast message from moonmchn:
 Machine x is stopping now: mchn machine stop x.
 ```
 
-with `the Moon MCHN daemon is stopping` as the reason when the daemon itself stops.
+with `mchn delete x` as the reason for a forced delete, and
+`the Moon MCHN daemon is stopping` when the daemon itself stops. An unforced
+`mchn delete` announces nothing: the engine has just reported the machine neither
+running, starting nor paused.
 The daemon then hangs up every session, so each `mchn exec` and `mchn shell`
 ends with exit status 129 before the machine disappears, and the stop follows at
 once. The announcement is best effort: Moon MCHN gives up on it after 5 seconds,
@@ -873,10 +887,14 @@ given included, with the digest it resolved to beside it (see [Images](#images))
 `mchn status --extended` prints that spec, as in the block above. A record:
 
 - is written before the boot, so its modification time is the start time;
-- is removed only once the engine confirms the machine is gone: `mchn stop`
-  succeeded, or the engine has no such machine (only its own `vm not found`
-  answer naming the machine counts), so a failing engine install keeps the record;
-- stays when `mchn stop` fails, so the machine stays listed and a retry finds it;
+- is removed only once the engine confirms the machine is gone: `mchn stop` or
+  `mchn delete` succeeded, or the engine has no such machine (only its own
+  `vm not found` answer naming the machine counts), so a failing engine install keeps
+  the record;
+- is removed by `mchn delete` without being read, so a record nothing else can read
+  can still go;
+- stays when `mchn stop` or `mchn delete` fails, so the machine stays listed and a
+  retry finds it;
 - stays when a boot fails and deleting the half-created machine fails too, and
   `mchn stop` retries the deletion;
 - survives daemon restarts, so a new daemon reports on the machines an earlier one

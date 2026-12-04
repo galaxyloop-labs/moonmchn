@@ -310,6 +310,21 @@ pub struct Status {
     pub pid: Option<u32>,
 }
 
+impl Status {
+    /// Whether someone may be using the machine: the engine reports it running, starting or
+    /// paused.
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        // Every state is named, so a new one needs a decision here.
+        match self.state {
+            State::Running | State::Starting | State::Paused => true,
+            State::Stopping | State::Deleting | State::Stopped | State::Failed | State::Unknown => {
+                false
+            }
+        }
+    }
+}
+
 /// Represents the state of a machine.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -320,6 +335,9 @@ pub enum State {
     Running,
     /// The machine is stopping.
     Stopping,
+    /// A `mchn delete` is deleting the machine with its disk. Only the daemon's claim on the
+    /// name reports it: no engine does.
+    Deleting,
     /// The engine is saving, or holds, the machine's execution for a later resume. `start`
     /// resumes it when the spec matches and refuses a different one; `stop` discards it.
     Paused,
@@ -339,6 +357,7 @@ impl fmt::Display for State {
             State::Starting => "starting",
             State::Running => "running",
             State::Stopping => "stopping",
+            State::Deleting => "deleting",
             State::Paused => "paused",
             State::Stopped => "stopped",
             State::Failed => "failed",
@@ -360,6 +379,7 @@ mod tests {
             (State::Starting, "starting"),
             (State::Running, "running"),
             (State::Stopping, "stopping"),
+            (State::Deleting, "deleting"),
             (State::Paused, "paused"),
             (State::Stopped, "stopped"),
             (State::Failed, "failed"),
@@ -374,6 +394,27 @@ mod tests {
             // Test Display implementation
             let displayed = state.to_string();
             assert_eq!(displayed, expected_str);
+        }
+    }
+
+    #[test]
+    fn only_a_running_starting_or_paused_machine_is_live() {
+        for (state, live) in [
+            (State::Starting, true),
+            (State::Running, true),
+            (State::Stopping, false),
+            (State::Deleting, false),
+            (State::Paused, true),
+            (State::Stopped, false),
+            (State::Failed, false),
+            (State::Unknown, false),
+        ] {
+            let status = Status {
+                name: "x".to_string(),
+                state,
+                pid: None,
+            };
+            assert_eq!(status.is_live(), live, "{state}");
         }
     }
 

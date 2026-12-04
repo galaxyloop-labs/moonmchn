@@ -1,11 +1,11 @@
-//! `mchn start`, `stop`, `status`, `list`, `exec` and `shell`: manage machines through the
-//! daemon.
+//! `mchn start`, `stop`, `delete`, `status`, `list`, `exec` and `shell`: manage machines
+//! through the daemon.
 
 use std::io::{self, IsTerminal, Stderr, Stdin, Stdout, Write};
 use std::os::unix::process::CommandExt;
 
 use anyhow::Context;
-use moonmchn::daemon::api::{MachineStart, MachineStatus, MachineStop};
+use moonmchn::daemon::api::{MachineDelete, MachineStart, MachineStatus, MachineStop};
 use moonmchn::image::Image;
 use moonmchn::machine;
 
@@ -23,6 +23,10 @@ pub(crate) fn run(subcommand: MachineCommand, out: &mut impl Write) -> anyhow::R
         MachineCommand::Stop { name } => match client()?.machine_stop(&name)? {
             MachineStop::Stopped => writeln!(out, "Machine {name} stopped"),
             MachineStop::NotRunning => writeln!(out, "Machine {name} not running"),
+        },
+        MachineCommand::Delete { name, force } => match client()?.machine_delete(&name, force)? {
+            MachineDelete::Deleted => writeln!(out, "Machine {name} deleted"),
+            MachineDelete::NotFound => writeln!(out, "Machine {name} not found"),
         },
         MachineCommand::Status { name, extended } => {
             let status = client()?.machine_status(&name)?;
