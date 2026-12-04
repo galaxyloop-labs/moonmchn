@@ -60,7 +60,7 @@ pub fn machine_config(spec: Spec, name: impl Into<String>) -> smolmachines::Mach
 
 /// Maps VM resources into SDK fields without changing their units or values.
 ///
-/// `smolmachines` 1.29.1 retains GPU shared-memory and CUDA settings in its config,
+/// `smolmachines` 1.36.1 retains GPU shared-memory and CUDA settings in its config,
 /// but does not forward them during local machine creation.
 #[must_use]
 pub fn resources(resources: &Resources) -> smolmachines::Resources {
@@ -73,11 +73,11 @@ pub fn resources(resources: &Resources) -> smolmachines::Resources {
         storage_gib: resources.storage,
         overlay_gib: resources.overlay,
         gpu: resources.gpu,
-        // FIXME: smolmachines 1.29.1 does not forward this as --gpu-vram
+        // FIXME: smolmachines 1.36.1 does not forward this as --gpu-vram
         // during local creation. Upgrade or fix its argument mapping before
         // relying on the suggested shared-memory size at launch.
         gpu_vram_mib: resources.gpu_vram,
-        // FIXME: smolmachines 1.29.1 stores this value but does not forward
+        // FIXME: smolmachines 1.36.1 stores this value but does not forward
         // --cuda during local machine creation. Upgrade or fix the SDK's
         // argument mapping before relying on this flag to enable CUDA.
         cuda: resources.cuda,
@@ -134,7 +134,7 @@ mod tests {
                     read_only: false,
                 },
                 Mount {
-                    source: "s3://bucket/models".into(),
+                    source: "/host/models".into(),
                     target: "/models".into(),
                     read_only: true,
                 },
@@ -162,7 +162,7 @@ mod tests {
             machine.mounts,
             [
                 smolmachines::Mount::new("/host/path with spaces", "/workspace"),
-                smolmachines::Mount::new("s3://bucket/models", "/models").read_only(),
+                smolmachines::Mount::new("/host/models", "/models").read_only(),
             ]
         );
         assert_eq!(

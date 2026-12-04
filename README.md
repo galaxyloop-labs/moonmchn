@@ -40,6 +40,7 @@ mchn start dev                       # boots a machine named dev from the offici
 mchn shell dev                       # opens a shell in it
 mchn exec dev -- uname -a            # runs one command in it
 mchn stop dev                        # stops it and discards its disk
+mchn delete dev                      # deletes it and its disk; --force while it runs
 mchn --help                          # shows all the commands
 ```
 

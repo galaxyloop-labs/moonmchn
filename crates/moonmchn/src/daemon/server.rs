@@ -90,11 +90,11 @@ pub enum Mode {
 /// running when the second ends keeps its record, and `serve_in` returns without waiting for
 /// either. [`serve`](crate::daemon::serve) passes 5 minutes.
 ///
-/// A start or a stop left behind keeps the daemon's lock on `daemon.pid` while it runs, so the
-/// lock is released when the last of them ends. A process that keeps running after `serve_in`
-/// returned cannot start another daemon in `dir` until the operations left behind are over:
-/// that daemon fails with [`Error::DaemonAlreadyRunning`]. The CLI's daemon process exits as
-/// soon as `serve_in` returns, which releases the lock.
+/// A start, a stop or a delete left behind keeps the daemon's lock on `daemon.pid` while it
+/// runs, so the lock is released when the last of them ends. A process that keeps running
+/// after `serve_in` returned cannot start another daemon in `dir` until the operations left
+/// behind are over: that daemon fails with [`Error::DaemonAlreadyRunning`]. The CLI's daemon
+/// process exits as soon as `serve_in` returns, which releases the lock.
 ///
 /// # Errors
 ///
@@ -204,9 +204,9 @@ pub fn serve_in<E: Engine>(
     // teardown that waited for everything, the pool is idle, and dropping the runtime would not
     // have waited either, so the normal path is unchanged.
     //
-    // A start or a stop left behind still holds its clone of the daemon's lock, so the lock is
-    // released when the last of them ends, possibly after `serve_in` has returned. Until then,
-    // a process that keeps running cannot start another daemon in `dir`, which keeps that
+    // A start, a stop or a delete left behind still holds its clone of the daemon's lock, so the
+    // lock is released when the last of them ends, possibly after `serve_in` has returned. Until
+    // then, a process that keeps running cannot start another daemon in `dir`, which keeps that
     // daemon from racing the operations left behind on a marker. The CLI's daemon process exits
     // at once, and releases the lock with it.
     runtime.shutdown_background();
@@ -345,6 +345,9 @@ async fn handle<E: Engine>(
         }
         Ok(Request::MachineStop { name }) => {
             send(&mut writer, machines.stop::<E>(name).await).await
+        }
+        Ok(Request::MachineDelete { name, force }) => {
+            send(&mut writer, machines.delete::<E>(name, force).await).await
         }
         Ok(Request::MachineList {}) => send(&mut writer, machines.list::<E>().await).await,
         Ok(Request::MachineResolve { name }) => send(&mut writer, machines.resolve(name)).await,

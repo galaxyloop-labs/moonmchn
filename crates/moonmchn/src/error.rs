@@ -119,6 +119,20 @@ pub enum Error {
         /// The machine's name.
         name: String,
     },
+    /// The machine is stopped, as its record says, so it takes no session until it starts
+    /// again.
+    #[error("machine {name} is stopped; run `mchn start {name}`")]
+    MachineStopped {
+        /// The machine's name.
+        name: String,
+    },
+    /// A delete without `--force` found the machine running, starting or paused: deleting it
+    /// would take its disk from under whoever is using it.
+    #[error("machine {name} is running; run `mchn stop {name}` first, or pass `--force`")]
+    MachineRunning {
+        /// The machine's name.
+        name: String,
+    },
     /// The engine reported a failure.
     #[error("the engine failed: {message}")]
     Engine {

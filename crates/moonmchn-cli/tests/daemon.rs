@@ -259,6 +259,19 @@ fn machine_stop_of_an_unknown_machine_is_not_running() {
 }
 
 #[test]
+fn machine_delete_of_an_unknown_machine_is_not_found() {
+    let runtime = Runtime::new();
+    runtime.start();
+
+    runtime
+        .mchn()
+        .args(["delete", "x"])
+        .assert()
+        .success()
+        .stdout("Machine x not found\n");
+}
+
+#[test]
 fn machine_start_without_configuration_fails() {
     let runtime = Runtime::new();
     runtime.start();
