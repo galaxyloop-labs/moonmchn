@@ -1,18 +1,20 @@
-//! The daemon's registry of machines: it starts, stops and reports on machines.
+//! The daemon's registry of machines: it starts, stops, deletes and reports on machines.
 //!
 //! # Four sources of state
 //!
 //! - **Markers, on disk.** One file per machine at `<state dir>/machines/<name>`, holding its
 //!   spec as TOML: what the machine was booted with, its image pinned to the digest it
-//!   resolved to. Above the spec, an `[egress]` table holds the token minted for the machine's
-//!   boot. A marker records that Moon MCHN owns a machine under that name. It outlives the
-//!   daemon, so a restarted daemon finds the machines an earlier one booted.
-//! - **The egress token map, in memory.** Loaded from the markers when the daemon starts,
-//!   filled by `register` after a marker is written, and emptied by `retire` when a machine's
-//!   marker is removed. Each boot receives its token and the daemon's bound loopback port.
+//!   resolved to. Above the spec, `power` says whether the machine is on, and an `[egress]`
+//!   table holds the token minted for the machine's last boot. A marker records that Moon MCHN
+//!   owns a machine under that name. It outlives the daemon, so a restarted daemon finds the
+//!   machines an earlier one booted.
+//! - **The egress token map, in memory.** Loaded from the markers that are `on` when the daemon
+//!   starts, filled by `register` after a marker is written, and emptied by `retire` when a
+//!   machine's marker is removed. Each boot receives its token and the daemon's bound loopback
+//!   port.
 //! - **In-flight claims, in memory.** A map from a name to what an operation is doing to that
-//!   machine right now (`Starting` or `Stopping`). It dies with the daemon, so a crash can never
-//!   leave a name stuck as busy.
+//!   machine right now (`Starting`, `Stopping` or `Deleting`). It dies with the daemon, so a
+//!   crash can never leave a name stuck as busy.
 //! - **The engine.** Whether a machine is running, booting or dead comes from the engine
 //!   (`Machine::attach`, then `Machine::status`). Markers and claims record what Moon MCHN
 //!   did; the engine has the final word on what exists.
@@ -24,19 +26,20 @@
 //!   blocking thread pool through `spawn_blocking`, so a slow boot never stalls other requests.
 //! - One `Mutex` guards the in-flight map, and the flag that closes admission, for the whole
 //!   daemon. It is held for a single `get`, `insert` or `remove` at a time, never across an
-//!   `.await`. The only I/O under it is the directory read in `close`.
+//!   `.await`. The only I/O under it is in `close`, which reads the directory and each record
+//!   in it.
 //! - The claim, an entry in that map, is what serializes operations on one name. Operations on
-//!   different names run in parallel. `start`, `stop` and `resolve` on a claimed name fail at
-//!   once with `MachineBusy`, and `status` and `list` report the claim's state.
+//!   different names run in parallel. `start`, `stop`, `delete` and `resolve` on a claimed name
+//!   fail at once with `MachineBusy`, and `status` and `list` report the claim's state.
 //! - `close` decides whether the daemon may shut down. An unforced close with machines running
-//!   changes nothing. Otherwise it closes admission: every later `start` or `stop` fails with
-//!   `DaemonStopping`.
+//!   changes nothing. Otherwise it closes admission: every later `start`, `stop` or `delete`
+//!   fails with `DaemonStopping`.
 //! - The lock on `daemon.pid`, taken by `instance::claim`, keeps every other daemon out of the
-//!   state directory. The registry owns it, and the blocking closures of `start`, `stop` and
-//!   `stop_all`, the ones that write and remove markers, each hold a clone until they end. The
-//!   teardown may give up on such a closure, and the daemon then returns while it still runs,
-//!   so the lock stays held until the last of them ends: no other daemon can claim the
-//!   directory while a marker in it may still change.
+//!   state directory. The registry owns it, and the blocking closures of `start`, `stop`,
+//!   `delete` and `stop_all`, the ones that write and remove markers, each hold a clone until
+//!   they end. The teardown may give up on such a closure, and the daemon then returns while it
+//!   still runs, so the lock stays held until the last of them ends: no other daemon can claim
+//!   the directory while a marker in it may still change.
 //!
 //! # Who may remove a marker
 //!
@@ -44,10 +47,10 @@
 //!
 //! - `boot`, rolling back the marker `start` just wrote, when the boot failed and the engine
 //!   left no machine behind (any boot error except `MachineLeftover`).
-//! - `start_existing`, replacing a machine the engine reports `Failed`, once `destroy` saw the
-//!   engine stop it or report `MachineNotFound`.
-//! - `stop`, through `destroy`, once the engine stopped the machine or reported
+//! - `stop`, through `destroy`, once the engine deleted the machine or reported
 //!   `MachineNotFound`.
+//! - `delete`, on the same two outcomes as `stop`. It never reads the marker's content, so it
+//!   clears a record nothing else can read.
 //! - `stop_all`, at the daemon's teardown, on the same two outcomes as `stop`. A machine still
 //!   in flight gets no stop and keeps its marker, and so does a machine whose stop has not
 //!   returned by the deadline.
@@ -57,12 +60,13 @@
 //!
 //! # Announcements
 //!
-//! `stop` and `stop_all` tell everyone in a machine that it is stopping now, and why, before
-//! they stop it: `broadcast` writes the message to every terminal in the guest through
-//! `Machine::exec`, then hangs up every session, so each one ends with an exit status before
-//! the machine disappears. It is best effort: `Machine::exec` gives up on it after
-//! `ANNOUNCE_TIMEOUT`, its result is dropped, and a machine that cannot hear it stops all the
-//! same. A daemon killed outright announces nothing, so silence means a malfunction.
+//! `stop`, `stop_all` and a forced `delete` tell everyone in a machine that it is stopping now,
+//! and why, before the engine stops or deletes it: `broadcast` writes the message to every
+//! terminal in the guest through `Machine::exec`, then hangs up every session, so each one ends
+//! with an exit status before the machine disappears. It is best effort: `Machine::exec` gives
+//! up on it after `ANNOUNCE_TIMEOUT`, its result is dropped, and a machine that cannot hear it
+//! stops all the same. A daemon killed outright announces nothing, so silence means a
+//! malfunction.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -75,7 +79,7 @@ use std::time::Duration;
 use tokio::task;
 
 use crate::config::EgressEndpoint;
-use crate::daemon::api::{MachineStart, MachineStatus, MachineStop};
+use crate::daemon::api::{MachineDelete, MachineStart, MachineStatus, MachineStop};
 use crate::daemon::egress;
 use crate::image::Image;
 use crate::machine::{self, Engine, GUEST_SHELL, Machine, State};
@@ -107,17 +111,6 @@ const SCRIPT_FLAG: &str = "-c";
 /// ordinary exit status before the machine disappears.
 const HANG_UP: &str = "kill -s HUP -1";
 
-/// The mount source prefixes that the engine fetches as remote volumes. Every other source is
-/// a host directory.
-///
-/// The list mirrors `Mount::is_remote` in smolmachines 1.29.1 (`src/config.rs`), so the daemon
-/// and the engine agree on which sources are host paths. A scheme that a later smolmachines
-/// adds stays refused until it is added here.
-///
-/// ponytail: the daemon copies one engine's rule. If a second engine ever arrives, the check
-/// moves into the `Engine` trait, so each engine answers for its own sources.
-const REMOTE_SCHEMES: [&str; 4] = ["s3://", "gs://", "r2://", "rclone://"];
-
 /// The daemon's in-flight claims, and whether it still admits new ones.
 ///
 /// One `Mutex` guards both fields together, so `close` can count the claims and close
@@ -127,7 +120,7 @@ struct Claims {
     /// Set by `close` when the daemon is about to shut down. From then on, `claim` refuses
     /// every name with `DaemonStopping`. Nothing ever clears it.
     closed: bool,
-    /// Machines that are currently being started or stopped, and which of the two.
+    /// Machines that are currently being started, stopped or deleted, and which of the three.
     names: HashMap<String, State>,
 }
 
@@ -142,8 +135,8 @@ fn claims(inflight: &Mutex<Claims>) -> MutexGuard<'_, Claims> {
     inflight.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A claim on a machine that is currently being started or stopped: while it lives, the
-/// machine's name is in flight.
+/// A claim on a machine that is currently being started, stopped or deleted: while it lives,
+/// the machine's name is in flight.
 ///
 /// An RAII guard: `Machines::claim` creates it, and dropping it releases the name on every way
 /// out of the owning scope, a panic included. So an operation that fails or panics can never
@@ -165,16 +158,31 @@ impl Drop for InFlight<'_> {
     }
 }
 
-/// The content of a machine's marker: what the daemon keeps for the machine's flows, and the
-/// spec it was booted with, its image pinned.
+/// Whether a machine is on, as the daemon records it in the marker: `On` from a boot until the
+/// engine confirms the stop, `Off` after. `daemon stop`, the decider's port and tokens, and
+/// sessions read it without asking the engine, whose own report is a [`machine::State`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Power {
+    /// Booted, with no stop confirmed since: the machine may be running.
+    On,
+    /// Stopped, as the engine confirmed: the machine does not run until its next start.
+    Off,
+}
+
+/// The content of a machine's marker: whether the machine is on, what the daemon keeps for its
+/// flows, and the spec it was booted with, its image pinned.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Marker {
+    /// Whether the machine is on. The token in `egress` is the last boot's: the decider answers
+    /// for it only while this says `on`, since a confirmed stop retires it.
+    pub(super) power: Power,
     pub(super) egress: MarkerEgress,
     pub(super) spec: machine::Spec,
 }
 
-/// The marker's `[egress]` table: the token minted for that boot.
+/// The marker's `[egress]` table: the token minted for the machine's last boot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MarkerEgress {
@@ -190,22 +198,24 @@ pub(super) struct Machines {
     /// file per machine, named after the machine.
     dir: PathBuf,
 
-    /// Machines that are currently being started or stopped, and which of the two, with the
-    /// flag that closes admission when the daemon shuts down.
+    /// Machines that are currently being started, stopped or deleted, and which of the three,
+    /// with the flag that closes admission when the daemon shuts down.
     ///
     /// One lock covers every name. Almost every use is a single hash operation (measured at 9
     /// to 40 ns) against about 20 µs for a whole request under load, so requests do not queue
-    /// on this lock. The exception is `close`, which reads the directory under it, once per
-    /// shutdown request. Shard it by name if profiling ever shows contention.
+    /// on this lock. The exception is `close`, which reads the directory and each record in it
+    /// under the lock, once per shutdown request. Shard it by name if profiling ever shows
+    /// contention.
     inflight: Mutex<Claims>,
 
     /// The lock on `daemon.pid` that `instance::claim` took, which keeps every other daemon out
     /// of the state directory.
     ///
     /// The registry owns it so it can hand a clone to each worker it spawns. Every worker that
-    /// may write or remove a marker, the blocking closures of `start`, `stop` and `stop_all`,
-    /// holds one until it ends, so the lock outlives the daemon for as long as such a worker
-    /// runs: the teardown may give up on one, and the daemon then returns while it still runs.
+    /// may write or remove a marker, the blocking closures of `start`, `stop`, `delete` and
+    /// `stop_all`, holds one until it ends, so the lock outlives the daemon for as long as such
+    /// a worker runs: the teardown may give up on one, and the daemon then returns while it
+    /// still runs.
     /// `Arc` shares ownership of the one `File` among its clones: the file closes, and the lock
     /// with it, when the last clone drops.
     lock: Arc<File>,
@@ -286,26 +296,36 @@ impl Machines {
 
     /// Starts a machine, or reports it already running.
     ///
-    /// Only a fresh boot pins the image, through `pin`: before the marker of a new machine, so
-    /// a failed resolution, or an image that contradicts its pin, leaves nothing behind, and
-    /// before `destroy` for a failed one, so such a failure keeps it. A machine that is kept is
-    /// compared with the request without resolving: a moved tag, or an archive rebuilt at the
-    /// same path, counts as the same machine, unless the request pins another digest. An
-    /// invalid image never reaches `start`: the request fails to deserialize first.
+    /// Every mount source is resolved to its real path first, through `resolve_mounts`, so a
+    /// new machine's record and the comparison with an existing one both hold the paths the
+    /// engine stores.
     ///
-    /// - `Started`: booted now, either from scratch or replacing a machine the engine reports
-    ///   `Failed`; or resumed, when the engine reports it `Paused` with a stored spec that
-    ///   satisfies the request.
-    /// - `AlreadyRunning`: running or starting with a stored spec that satisfies the request,
-    ///   so nothing changes. This makes `start` idempotent.
-    /// - Errors: `InvalidMachineName`; `InvalidMountSource` when a host mount source is a
-    ///   relative path; `MachineBusy` when another operation holds the name or the engine
-    ///   reports the machine stopping; `MachineConfigMismatch` when it runs, or is paused, with
-    ///   a stored spec that does not satisfy the request; `MachineUnknown` when the engine
-    ///   cannot report it; `ImageResolve` when the engine cannot resolve the image's digest;
-    ///   `ImageDigestMismatch` when the image holds other content than the request pins;
-    ///   `TokenMint` when the operating system's random source fails; `MachineLeftover` when
-    ///   the boot and the engine's cleanup both failed; filesystem and engine errors otherwise.
+    /// Only a new machine pins its image, through `pin`, before its marker is written, so a
+    /// failed resolution, or an image that contradicts its pin, leaves nothing behind. A machine
+    /// that exists keeps the image its record pins, and the request is compared with it without
+    /// resolving: a moved tag, or an archive rebuilt or removed, names the same image, unless
+    /// the request pins another digest. So its next start reads no archive and asks no
+    /// registry. An invalid image never reaches `start`: the request fails to deserialize
+    /// first.
+    ///
+    /// - `Started`: a new machine booted; a machine the engine reports `Stopped` or `Failed`
+    ///   booted with its disk and the request's settings; or a paused machine resumed, when its
+    ///   record holds the request's settings.
+    /// - `AlreadyRunning`: running or starting with the request's settings, so nothing
+    ///   changes. This makes `start` idempotent.
+    /// - Errors: `InvalidMachineName`; `InvalidMountSource` when a mount source is not an
+    ///   absolute path; `Io`, naming the source as written, when a mount source does not
+    ///   resolve, such as a directory that does not exist; `MachineBusy` when another operation
+    ///   holds the name or the engine reports the machine stopping; `MachineRecordUnreadable`
+    ///   when the machine's record is empty or does not parse; `MachineImageMismatch` when the
+    ///   request names another image than the record; `MachineConfigMismatch` when the machine
+    ///   runs, or is paused, with other settings; `MachineUnknown` when the engine cannot report
+    ///   it; `MachineFailed` when the engine reports it failed and refuses to boot it;
+    ///   `ImageResolve` when the engine cannot resolve a new machine's image;
+    ///   `ImageDigestMismatch` when that image holds other content than the request pins;
+    ///   `TokenMint` when the operating system's random source fails; `MachineLeftover` when a
+    ///   new machine's boot and the engine's cleanup both failed; filesystem and engine errors
+    ///   otherwise.
     pub(super) async fn start<E: Engine>(
         &self,
         name: String,
@@ -314,6 +334,8 @@ impl Machines {
         // Validate before claiming, so a request with an invalid name or mount source never
         // enters the in-flight map.
         let marker = machine_marker(&self.dir, &name)?;
+        // Apart from `resolve_mounts`: this check reads no file, so it runs here, ahead of the
+        // claim, where no blocking call may run.
         validate_mounts(&spec)?;
 
         // Claim the name for the whole operation: `_claim` lives until `start` returns,
@@ -340,6 +362,11 @@ impl Machines {
             // at the teardown.
             let _lock = lock;
 
+            // Real paths first, so a new record and a comparison with an existing one both hold
+            // what the engine stores. Apart from `validate_mounts`: `canonicalize` reads the
+            // filesystem, so it runs here, on the blocking pool, behind the claim.
+            let spec = resolve_mounts(spec)?;
+
             // A marker exists, so Moon MCHN already owns a machine with this name.
             if marker_exists(&marker)? {
                 return start_existing::<E>(&name, &marker, spec, &egress);
@@ -351,6 +378,7 @@ impl Machines {
             let spec = pin::<E>(spec)?;
             let token = egress::Token::mint()?;
             let minted = Marker {
+                power: Power::On,
                 egress: MarkerEgress { token },
                 spec,
             };
@@ -368,7 +396,7 @@ impl Machines {
 
     /// Stops a machine and removes its marker, or reports it not running.
     ///
-    /// - `Stopped`: the engine stopped the machine, and its marker is removed.
+    /// - `Stopped`: the engine deleted the machine, and its marker is removed.
     /// - `NotRunning`: Moon MCHN owns no machine under this name. Either there is no marker, or
     ///   the engine reported the machine already gone (`MachineNotFound`) and the stale marker
     ///   is removed.
@@ -417,6 +445,87 @@ impl Machines {
             } else {
                 Ok(MachineStop::NotRunning)
             }
+        })
+        .await
+    }
+
+    /// Deletes a machine with its disk and removes its marker, or reports it not found.
+    ///
+    /// - `Deleted`: the engine deleted the machine, or reported it already gone
+    ///   (`MachineNotFound`), and its marker is removed with its token.
+    /// - `NotFound`: Moon MCHN owns no machine under this name: there is no marker.
+    /// - Errors: `InvalidMachineName`; `MachineBusy` when another operation holds the name;
+    ///   without `force`, `MachineRunning` when the engine reports the machine running,
+    ///   starting or paused, `MachineBusy` when it reports it stopping, and `MachineUnknown`
+    ///   when it cannot report it: only `Stopped` and `Failed` confirm a machine off;
+    ///   filesystem and engine errors otherwise. An engine error keeps the
+    ///   marker, because the machine may still exist, so a later `delete` can find it again.
+    ///
+    /// Without `force` the engine is asked for the machine's state under the name's claim, so
+    /// no `start` slips in between. With `force` it is not asked, and everyone in the machine
+    /// is told before it goes, with `mchn delete <name>` as the reason; an unforced delete has
+    /// no one to tell. `delete` never reads the marker's content, so it clears a record nothing
+    /// else can read.
+    pub(super) async fn delete<E: Engine>(
+        &self,
+        name: String,
+        force: bool,
+    ) -> Result<MachineDelete> {
+        // Validate before claiming, so an invalid name never enters the in-flight map.
+        let marker = machine_marker(&self.dir, &name)?;
+        // Claim the name for the whole operation, as `stop` does. Meanwhile `status` and `list`
+        // show the machine `deleting`, and every other operation on it fails with that state.
+        let _claim = self.claim(&name, State::Deleting)?;
+
+        // Keep the daemon's lock and its egress state alive, as in `start`.
+        let lock = Arc::clone(&self.lock);
+        let egress = Arc::clone(&self.egress);
+
+        // Engine calls and file I/O block, so the rest runs on the blocking pool.
+        blocking(move || {
+            // Holds the daemon's lock while this closure runs, as in `start`.
+            let _lock = lock;
+
+            // Checked under the claim: `start` claims a name before it writes the marker, so a
+            // check made before claiming could miss a machine that is about to boot.
+            if !marker_exists(&marker)? {
+                return Ok(MachineDelete::NotFound);
+            }
+
+            let machine = E::Machine::attach(&name)?;
+
+            // A forced delete never asks the engine, so a machine it cannot report can still be
+            // deleted, and it tells everyone inside first, as `stop` does. An unforced one asks
+            // under the claim, so no `start` slips in between, and has no one to tell once the
+            // engine confirmed the machine off.
+            if force {
+                drop(machine.exec(
+                    &broadcast(&name, &format!("mchn delete {name}")),
+                    ANNOUNCE_TIMEOUT,
+                ));
+            } else {
+                let status = machine.status()?;
+                match status.state {
+                    State::Stopped | State::Failed => {}
+                    State::Running | State::Starting | State::Paused => {
+                        return Err(Error::MachineRunning { name });
+                    }
+                    // The engine is stopping the machine, which may still run: refuse, as
+                    // `start` does. The engine never reports `Deleting`, a claim's state.
+                    State::Stopping | State::Deleting => {
+                        return Err(Error::MachineBusy {
+                            name,
+                            state: status.state,
+                        });
+                    }
+                    // No usable answer is no evidence that the machine is off.
+                    State::Unknown => return Err(Error::MachineUnknown { name }),
+                }
+            }
+
+            destroy(machine, &marker, &egress, &name)?;
+
+            Ok(MachineDelete::Deleted)
         })
         .await
     }
@@ -482,8 +591,11 @@ impl Machines {
 
     /// Counts the machines, and closes admission when the shutdown may go ahead.
     ///
-    /// The count is the union of the names with a marker and the names in flight: a boot that
-    /// has not written its marker yet counts, and a name with both counts once.
+    /// The count is the union of the names in flight and the names whose record does not say
+    /// that the machine is stopped (`is_stopped_record`): a boot that has not written its
+    /// marker yet counts, a name with both counts once, and an empty or unreadable record
+    /// counts, since its machine may be running. A stopped machine runs nothing, so it does not
+    /// count.
     ///
     /// - `force`, or nothing to count: sets `closed`, so every later `claim` fails with
     ///   `DaemonStopping`. The caller shuts the daemon down.
@@ -496,9 +608,14 @@ impl Machines {
     pub(super) fn close(&self, force: bool) -> Result<usize> {
         let mut inflight = claims(&self.inflight);
 
-        // The directory read happens under the lock, so the count sees the same claims as the
-        // decision below. A `HashSet` counts a name with both a marker and a claim once.
-        let mut machines: HashSet<String> = self.names()?.into_iter().collect();
+        // The directory and its records are read under the lock, so the count sees the same
+        // claims as the decision below. A `HashSet` counts a name with both a record and a claim
+        // once.
+        let mut machines: HashSet<String> = self
+            .names()?
+            .into_iter()
+            .filter(|name| !is_stopped_record(&self.dir.join(name)))
+            .collect();
         machines.extend(inflight.names.keys().cloned());
         let count = machines.len();
 
@@ -520,7 +637,7 @@ impl Machines {
     ///
     /// Returns each name with its outcome, in no particular order:
     ///
-    /// - `Ok(())`: the engine stopped the machine, or reported it gone (`MachineNotFound`), and
+    /// - `Ok(())`: the engine deleted the machine, or reported it gone (`MachineNotFound`), and
     ///   its marker is removed.
     /// - `Err(MachineBusy)` with the claim's state: an operation still runs on the machine, so
     ///   no stop started, and the marker stays for that operation or for the next daemon.
@@ -606,8 +723,8 @@ impl Machines {
         Ok(outcomes)
     }
 
-    /// Resolves a machine's name: succeeds once a marker shows that Moon MCHN owns the machine
-    /// and no operation holds the name.
+    /// Resolves a machine's name: succeeds once a marker shows that Moon MCHN owns the machine,
+    /// its record does not say that it is stopped, and no operation holds the name.
     ///
     /// `resolve` consults claims and markers only, so a machine the engine cannot report still
     /// resolves, and the session that follows meets the engine's error.
@@ -615,8 +732,9 @@ impl Machines {
     /// # Errors
     ///
     /// Returns [`Error::InvalidMachineName`] when the name is invalid; [`Error::MachineBusy`]
-    /// with the claim's state while a start or a stop holds the name; [`Error::MachineNotFound`]
-    /// when no marker exists; [`Error::Io`] when the marker cannot be checked.
+    /// with the claim's state while a start, a stop or a delete holds the name;
+    /// [`Error::MachineNotFound`] when no marker exists; [`Error::MachineStopped`] when the
+    /// record says `off`; [`Error::Io`] when the marker cannot be checked.
     pub(super) fn resolve(&self, name: String) -> Result<()> {
         // Validate the name and build the marker path. An invalid name stops here, before it
         // touches the map or the filesystem.
@@ -630,11 +748,14 @@ impl Machines {
             return Err(Error::MachineBusy { name, state });
         }
 
-        // One `try_exists` on the runtime thread, like `status`'s read of a marker in flight.
-        // Nothing awaits since the claim check, so no other request can claim the name in
-        // between.
+        // One `try_exists` and one small read on the runtime thread, like `status`'s read of a
+        // marker in flight. Nothing awaits since the claim check, so no other request can claim
+        // the name in between.
         if !marker_exists(&marker)? {
             return Err(Error::MachineNotFound { name });
+        }
+        if is_stopped_record(&marker) {
+            return Err(Error::MachineStopped { name });
         }
 
         Ok(())
@@ -760,12 +881,32 @@ fn boot<E: Engine>(
     Ok(MachineStart::Started(machine.status()?))
 }
 
-/// Starts `name` when a marker exists: Moon MCHN already owns a machine under that name, and
-/// the engine's answer about it decides what happens.
+/// Starts `name` when a marker exists: Moon MCHN already owns a machine under that name.
 ///
-/// The marker belongs to that machine, so every way out keeps it, except the `Failed` case,
-/// where the engine confirms the machine dead and a fresh boot replaces it. Errors from the
-/// engine return at once with the marker kept: failing to inspect a machine is no evidence
+/// The record decides first, then the image, then the engine, so a refusal the record alone
+/// decides never asks the engine:
+///
+/// - The record: an empty one, or one that does not parse, refuses the start with
+///   `MachineRecordUnreadable`.
+/// - The image: a request that does not name the record's image refuses it with
+///   `MachineImageMismatch`, whatever the machine's state.
+/// - The engine: `Running`, `Starting` and `Paused` go to `reuse`, which compares the
+///   settings alone. `Stopping` refuses with `MachineBusy`, and `Unknown` with
+///   `MachineUnknown`.
+/// - `Stopped` and `Failed`: the machine boots with its disk. The next spec takes the record's
+///   image, its digest included, and the request's settings; nothing pins the image again.
+///   `Machine::update` moves the engine to those settings, and its error returns with the
+///   engine and the record as they were. Then a new token is minted, the record is rewritten
+///   `on` with that token and the next spec, the token is registered, and `Machine::power_on`
+///   boots the machine. When `power_on` fails, `Machine::stop` follows: once it succeeds, the
+///   token is retired and the record rewritten `off`; when it fails too, the machine may be
+///   running, so the token and the record stay `on`. The error is `power_on`'s either way.
+/// - A machine the engine reported `Failed` wraps the error of `update` or `power_on` in
+///   `MachineFailed`, which names `mchn delete`: a machine the engine no longer holds fails in
+///   `update`, ahead of the boot.
+///
+/// No way out removes the marker or deletes the machine: `mchn delete` alone does. Errors from
+/// the engine return at once with the marker kept: failing to inspect a machine is no evidence
 /// that it is gone.
 fn start_existing<E: Engine>(
     name: &str,
@@ -773,6 +914,23 @@ fn start_existing<E: Engine>(
     spec: machine::Spec,
     egress: &egress::State,
 ) -> Result<MachineStart> {
+    let record = match read_marker(marker) {
+        Ok(Some(record)) => record,
+        Ok(None) | Err(Error::ConfigDeserialization { .. }) => {
+            return Err(Error::MachineRecordUnreadable {
+                name: name.to_string(),
+            });
+        }
+        Err(e) => return Err(e),
+    };
+
+    if !record.spec.names_the_image_of(&spec) {
+        return Err(Error::MachineImageMismatch {
+            name: name.to_string(),
+            image: record.spec.image.name.to_string(),
+        });
+    }
+
     let machine = E::Machine::attach(name)?;
     let status = machine.status()?;
 
@@ -780,50 +938,103 @@ fn start_existing<E: Engine>(
         // The machine is alive, the engine is still bringing it up, or the engine holds its
         // saved execution for a later resume.
         State::Running | State::Starting | State::Paused => {
-            reuse(&machine, status, name, marker, &spec)
+            reuse(&machine, status, name, &record.spec, &spec)
         }
         // The engine is stopping the machine: it is neither usable nor gone yet. Refuse, and
-        // let the caller retry once the stop has finished.
-        State::Stopping => Err(Error::MachineBusy {
+        // let the caller retry once the stop has finished. The engine never reports
+        // `Deleting`, a claim's state, so that arm only keeps the match whole.
+        State::Stopping | State::Deleting => Err(Error::MachineBusy {
             name: name.to_string(),
             state: status.state,
         }),
-        // The engine reports the machine dead: stopped, errored or deleted. Pin the image and
-        // mint a token first, so a failed resolution, an image that contradicts its pin, or a
-        // failed mint keeps the dead machine and its marker as they are. Then delete it, write
-        // the new marker, and boot fresh. From the new marker on, the boot's rollback may
-        // remove it.
-        State::Failed => {
-            let spec = pin::<E>(spec)?;
+        // The machine is down: it boots again with its disk, the record's image and the
+        // request's settings. `update` runs first, so its refusal leaves the engine and the
+        // record as they were; the record turns `on` before the token is registered, so the
+        // token answers only once the record holds it.
+        State::Failed | State::Stopped => {
+            let failed = status.state == State::Failed;
+
+            let next = machine::Spec {
+                image: record.spec.image.clone(),
+                ..spec
+            };
+
+            machine
+                .update(&record.spec, &next)
+                .map_err(|e| wrap_failed(failed, name, e))?;
+
             let token = egress::Token::mint()?;
             let minted = Marker {
+                power: Power::On,
                 egress: MarkerEgress { token },
-                spec,
+                spec: next,
             };
-            destroy(machine, marker, egress, name)?;
-            write_marker(marker, &minted)?;
+            rewrite_marker(marker, &minted)?;
             let binding = egress.register(name, &minted);
-            boot::<E>(name, marker, minted.spec, egress, &binding)
+            power_on_or_stop(&machine, name, marker, minted, &binding, egress)
+                .map_err(|e| wrap_failed(failed, name, e))?;
+
+            Ok(MachineStart::Started(machine.status()?))
         }
         // The engine gave no usable answer. Acting on it could destroy a healthy machine, so
-        // refuse and leave the choice to the user: retry, or `stop` to discard the machine.
+        // refuse and leave the choice to the user: retry, or `delete` to discard the machine.
         State::Unknown => Err(Error::MachineUnknown {
             name: name.to_string(),
         }),
     }
 }
 
-/// Keeps a machine that is running, starting or paused, when its stored spec satisfies `spec`.
+/// Wraps `error` in `MachineFailed` when the engine reported `name` as `Failed`, so the
+/// message names `mchn delete`; any other error returns as it is.
+fn wrap_failed(failed: bool, name: &str, error: Error) -> Error {
+    if failed {
+        Error::MachineFailed {
+            name: name.to_string(),
+            message: error.to_string(),
+        }
+    } else {
+        error
+    }
+}
+
+/// Boots `machine` under `minted`, the record `start_existing` just rewrote `on`, its token
+/// registered as `binding`.
 ///
-/// No digest is resolved: `Spec::satisfies` counts the stored digest only when `spec` names
-/// one. So a moved tag, or an archive rebuilt at the same path, counts as the same machine,
-/// and a different image, or another pinned digest, as a different spec.
+/// When `power_on` fails, `Machine::stop` follows. A machine that stopped is off: its token
+/// stops answering and its record turns `off`. One that would not stop may be running, so both
+/// stay. The error is `power_on`'s either way.
+fn power_on_or_stop<M: Machine>(
+    machine: &M,
+    name: &str,
+    marker: &Path,
+    minted: Marker,
+    binding: &EgressEndpoint,
+    egress: &egress::State,
+) -> Result<()> {
+    machine.power_on(binding).inspect_err(|_| {
+        if machine.stop().is_ok() {
+            egress.retire(name);
+            // The boot's error is the one to report; a record left `on` only makes
+            // `daemon stop` count a stopped machine as running.
+            drop(rewrite_marker(
+                marker,
+                &Marker {
+                    power: Power::Off,
+                    ..minted
+                },
+            ));
+        }
+    })
+}
+
+/// Keeps a machine that is running, starting or paused, when its record holds the settings of
+/// `spec`: the mounts, the resources and the egress lists, as `Spec::has_the_settings_of`
+/// compares them. `start_existing` checked the image before it asked the engine.
 ///
-/// A different spec needs a fresh boot, which would discard the machine, and a
-/// paused machine's saved execution with it, so a paused machine follows the same rule as a
-/// running one. A marker without a spec (`None`) counts as different. The user
-/// resolves a mismatch with `stop`, then `start`: `stop` is the explicit way to discard a
-/// machine, saved execution included.
+/// A running machine takes other settings only at its next boot, so other settings refuse the
+/// start with `MachineConfigMismatch`. A paused machine follows the same rule as a running
+/// one: applying them would discard its saved execution. The user resolves a mismatch with
+/// `mchn stop`, then `mchn start`, which boots the machine with the new settings.
 ///
 /// With the same spec, a paused machine is resumed, which keeps the work the engine
 /// saved: the SDK documents resume as the way out of `Paused`. If the resume fails, or the
@@ -833,10 +1044,10 @@ fn reuse<M: Machine>(
     machine: &M,
     status: machine::Status,
     name: &str,
-    marker: &Path,
+    stored: &machine::Spec,
     spec: &machine::Spec,
 ) -> Result<MachineStart> {
-    if !read_marker(marker)?.is_some_and(|stored| stored.spec.satisfies(spec)) {
+    if !stored.has_the_settings_of(spec) {
         return Err(Error::MachineConfigMismatch {
             name: name.to_string(),
         });
@@ -848,26 +1059,26 @@ fn reuse<M: Machine>(
     Ok(MachineStart::AlreadyRunning(status))
 }
 
-/// Stops `machine`, removes its marker, and retires its token. Returns `true` when the engine
-/// stopped it, and `false` when the engine reported `MachineNotFound`: the one confirmation
-/// that a machine is gone, which makes the marker stale.
+/// Deletes `machine` with its disk, removes its marker, and retires its token. Returns `true`
+/// when the engine deleted it, and `false` when the engine reported `MachineNotFound`: the one
+/// confirmation that a machine is gone, which makes the marker stale.
 ///
 /// Any other error returns before the marker is touched: the machine may still exist, and the
-/// marker is how a later `stop` finds it.
+/// marker is how a later `stop` or `delete` finds it.
 fn destroy<M: Machine>(
     machine: M,
     marker: &Path,
     egress: &egress::State,
     name: &str,
 ) -> Result<bool> {
-    let stopped = match machine.stop() {
+    let deleted = match machine.delete() {
         Ok(()) => true,
         Err(Error::MachineNotFound { .. }) => false,
         Err(e) => return Err(e),
     };
     remove_marker(marker)?;
     egress.retire(name);
-    Ok(stopped)
+    Ok(deleted)
 }
 
 /// A row for a machine with no process to report: one in flight, whose claim says what is
@@ -890,10 +1101,40 @@ fn status_without_pid(name: String, state: State) -> machine::Status {
 ///   behind, because the temporary file is removed when it is dropped.
 /// - Creates the file with mode `0o600` (`MACHINE_RECORD_FILE_MODE`): readable and writable by
 ///   its owner only, like the private directory it sits in.
-/// - Nothing calls `sync_all`, so a power loss shortly after a write can leave the marker
-///   empty or missing. A crash of the daemon alone cannot, because the kernel already holds
-///   the data.
+/// - Flushes the temporary file with `sync_all` before the move, so the marker's name appears
+///   only over content already on disk, and a power loss cannot leave it empty. The directory
+///   is not flushed, so a power loss shortly after a write can still lose the marker. A crash
+///   of the daemon alone cannot, because the kernel already holds the data.
 fn write_marker(path: &Path, marker: &Marker) -> Result<()> {
+    prepare_marker(path, marker)?
+        .persist_noclobber(path)
+        .map_err(|e| Error::io(path, e.error))?;
+
+    Ok(())
+}
+
+/// Replaces the machine record file at `path` with `marker`, atomically.
+///
+/// - Serializes first, so a marker that cannot be serialized leaves the record as it is.
+/// - Writes a temporary file next to `path`, flushes it with `sync_all`, then moves it over
+///   `path`: a reader finds the old record or the new one, never a part of either. A write that
+///   fails partway leaves the old record and no temporary file, which is removed when dropped.
+/// - Creates the file with mode `0o600` (`MACHINE_RECORD_FILE_MODE`), as `write_marker` does.
+///   The directory is not flushed, as there.
+///
+/// `start_existing` calls it under the name's claim, so no other operation writes or removes
+/// the record meanwhile.
+fn rewrite_marker(path: &Path, marker: &Marker) -> Result<()> {
+    prepare_marker(path, marker)?
+        .persist(path)
+        .map_err(|e| Error::io(path, e.error))?;
+
+    Ok(())
+}
+
+/// Serializes `marker` into an owner-only temporary file next to `path` and flushes it to disk.
+/// The caller persists the file; dropping it without persisting removes it.
+fn prepare_marker(path: &Path, marker: &Marker) -> Result<tempfile::NamedTempFile> {
     let contents = toml::to_string_pretty(marker).map_err(Error::ConfigSerialization)?;
 
     // `path` is `<dir>/<name>`, so the temporary file lands in the markers directory, on the
@@ -908,10 +1149,9 @@ fn write_marker(path: &Path, marker: &Marker) -> Result<()> {
         .map_err(|e| Error::io(path, e))?;
     file.write_all(contents.as_bytes())
         .map_err(|e| Error::io(path, e))?;
-    file.persist_noclobber(path)
-        .map_err(|e| Error::io(path, e.error))?;
+    file.as_file().sync_all().map_err(|e| Error::io(path, e))?;
 
-    Ok(())
+    Ok(file)
 }
 
 /// Reads a machine record file and returns the marker it holds.
@@ -920,12 +1160,14 @@ fn write_marker(path: &Path, marker: &Marker) -> Result<()> {
 /// - A missing file reads as `None`, so a marker removed between a caller's existence check
 ///   and this read causes no error.
 /// - An empty file reads as `None` too, checked before parsing, which would fail on the
-///   missing fields. A power loss can leave a marker empty (see `write_marker`); its machine
-///   then still reports its state, with no spec.
+///   missing fields. `write_marker` flushes a marker before its name appears, so an empty one
+///   comes from elsewhere, such as a write by an earlier version cut short by a power loss, or
+///   a hand edit; its machine then still reports its state, with no spec.
 /// - A file that does not parse is an error (`ConfigDeserialization`), so a corrupt record is
 ///   never mistaken for a missing one. `Marker` denies unknown fields at every level, its
 ///   `[egress]` table and its spec's tables included, so a marker written by a Moon MCHN
-///   version with more fields fails to parse here as well.
+///   version with more fields fails to parse here as well. So does a marker without `power`,
+///   as v0.2.1 wrote it: the field is required.
 ///
 /// # Errors
 ///
@@ -950,11 +1192,27 @@ pub(super) fn read_marker(path: &Path) -> Result<Option<Marker>> {
     Ok(Some(marker))
 }
 
+/// Whether the record at `path` says that its machine is stopped: `true` only for a record
+/// that reads and holds `power = "off"`.
+///
+/// Every other record answers `false`, since its machine may be running: an empty one, one that
+/// does not parse, a record without `power` among them, and one that cannot be read. A missing
+/// record answers `false` too.
+pub(super) fn is_stopped_record(path: &Path) -> bool {
+    matches!(
+        read_marker(path),
+        Ok(Some(Marker {
+            power: Power::Off,
+            ..
+        }))
+    )
+}
+
 /// Removes a machine record file.
 /// A missing file counts as removed (idempotency).
 ///
-/// `start` calls it to roll back a failed boot and to replace a failed machine; `stop` calls it
-/// once the engine has stopped the machine or reported it gone.
+/// `start` calls it to roll back the failed boot of a new machine; `stop` and `delete` call it
+/// once the engine has deleted the machine or reported it gone.
 fn remove_marker(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -1047,24 +1305,20 @@ fn is_name_char(c: char) -> bool {
 
 /// Validates the mount sources of a machine spec.
 ///
-/// A source that starts with one of `REMOTE_SCHEMES`, such as `s3://bucket/prefix`, is a
-/// remote volume and passes untouched. Every other source is a host directory, a URL with any
-/// other scheme such as `http://host/x` included, and must be an absolute path. The engine
-/// resolves a relative path against the daemon's working directory: wherever `daemon start`
-/// ran, a directory the user starting the machine never chose. A relative source could then
-/// fail for no visible reason, or expose an unrelated directory to the guest, writable by
-/// default.
+/// Every source is a host directory and must be an absolute path. Moon MCHN mounts no remote
+/// source, and a URL such as `s3://bucket/prefix` is no absolute path, so it is refused too.
+/// The engine resolves a relative path against the daemon's working directory: wherever
+/// `daemon start` ran, a directory the user starting the machine never chose. A relative
+/// source could then fail for no visible reason, or expose an unrelated directory to the
+/// guest, writable by default.
 ///
 /// # Errors
 ///
-/// - [`Error::InvalidMountSource`] for the first host source that is a relative path.
+/// - [`Error::InvalidMountSource`] for the first source that is not an absolute path.
 fn validate_mounts(spec: &machine::Spec) -> Result<()> {
     for mount in &spec.mounts {
-        let remote = REMOTE_SCHEMES
-            .iter()
-            .any(|scheme| mount.source.starts_with(scheme));
         // On Unix, a path is absolute when it starts with `/`.
-        if !remote && !Path::new(&mount.source).is_absolute() {
+        if !Path::new(&mount.source).is_absolute() {
             return Err(Error::InvalidMountSource {
                 path: mount.source.clone(),
             });
@@ -1072,6 +1326,42 @@ fn validate_mounts(spec: &machine::Spec) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Replaces each mount source of `spec` with its real path, from `fs::canonicalize`: every
+/// symbolic link followed, and every `.` and `..` resolved.
+///
+/// The engine stores a mount by its real path, so the record holds that path too, and `start`
+/// resolves the request before it compares it with a record or writes one:
+///
+/// - A running machine mounts the directory a symbolic link named at its boot. Once the link
+///   points elsewhere, the real paths differ, and `start` refuses with `MachineConfigMismatch`
+///   where the text as written would read as the same settings.
+/// - A source that does not exist is refused here, naming it as written, before any record is
+///   written or the engine is asked.
+///
+/// `Machine::update` needs none of it: it removes the mounts the engine lists.
+///
+/// It reads the filesystem, so `start` calls it on the blocking pool.
+///
+/// # Errors
+///
+/// - [`Error::Io`], naming the source as written, for the first source that does not resolve,
+///   such as a directory that does not exist, or whose real path is not UTF-8.
+// shortcut: the daemon resolves sources because smolvm stores a mount by its real path; move
+// this step behind the `Engine` trait when a second engine arrives.
+fn resolve_mounts(mut spec: machine::Spec) -> Result<machine::Spec> {
+    for mount in &mut spec.mounts {
+        let real =
+            fs::canonicalize(&mount.source).map_err(|e| Error::io(Path::new(&mount.source), e))?;
+
+        mount.source = real
+            .into_os_string()
+            .into_string()
+            .map_err(|_| Error::io(Path::new(&mount.source), ErrorKind::InvalidData.into()))?;
+    }
+
+    Ok(spec)
 }
 
 /// Runs `f` on tokio's blocking thread pool and returns what it returned.
@@ -1100,14 +1390,31 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
 
     use super::*;
+    use crate::config::Resources;
     use crate::daemon::{instance, state};
     use crate::image::Digest;
+
+    /// A stopped machine's marker, as `tests/machines.rs` writes one by hand: `power = "off"`
+    /// above the token `a` 64 times in `[egress]` and a spec with its image pinned.
+    const STOPPED_MARKER: &str = r#"power = "off"
+
+[egress]
+token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[spec.image]
+name = "ghcr.io/org/name:latest"
+digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[spec.resources]
+cpus = 1
+"#;
 
     #[test]
     fn a_marker_writes_its_egress_table_above_the_spec() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("alpha");
         let marker = Marker {
+            power: Power::On,
             egress: MarkerEgress {
                 token: egress::Token([0xaa; 32]),
             },
@@ -1123,10 +1430,11 @@ mod tests {
         write_marker(&path, &marker).unwrap();
         let text = fs::read_to_string(&path).unwrap();
 
-        // The token's table comes first, then the spec's, its image a table of its own.
+        // `power` comes first, then the token's table, then the spec's, its image a table of its
+        // own.
         assert!(
             text.starts_with(&format!(
-                "[egress]\ntoken = \"{}\"\n\n[spec]\n",
+                "power = \"on\"\n\n[egress]\ntoken = \"{}\"\n\n[spec]\n",
                 "a".repeat(64)
             )),
             "{text}"
@@ -1159,6 +1467,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("alpha");
         let marker = Marker {
+            power: Power::On,
             egress: MarkerEgress {
                 token: egress::Token([0xaa; 32]),
             },
@@ -1175,6 +1484,38 @@ mod tests {
         assert_eq!(read_marker(&path).unwrap(), Some(marker));
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
         // The refused write's temporary file is gone: the marker is the directory's one entry.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rewrite_marker_replaces_the_record_and_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alpha");
+        let first = Marker {
+            power: Power::On,
+            egress: MarkerEgress {
+                token: egress::Token([0xaa; 32]),
+            },
+            spec: machine::Spec::default(),
+        };
+        write_marker(&path, &first).unwrap();
+        let second = Marker {
+            power: Power::Off,
+            spec: machine::Spec {
+                resources: Resources {
+                    cpus: Some(2),
+                    ..Resources::default()
+                },
+                ..machine::Spec::default()
+            },
+            ..first
+        };
+
+        rewrite_marker(&path, &second).unwrap();
+
+        assert_eq!(read_marker(&path).unwrap(), Some(second));
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
+        // The temporary file is gone: the record is the directory's one entry.
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
@@ -1235,6 +1576,20 @@ mod tests {
         assert_eq!(machines.close(false).unwrap(), 2);
         // A refused shutdown leaves admission open.
         assert!(machines.claim("c", State::Starting).is_ok());
+    }
+
+    #[test]
+    fn close_counts_a_stopped_record_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let machines = registry(dir.path());
+        fs::write(machines.dir.join("a"), STOPPED_MARKER).unwrap();
+
+        // A stopped machine does not count, so the unforced close shuts admission.
+        assert_eq!(machines.close(false).unwrap(), 0);
+        assert!(matches!(
+            machines.claim("a", State::Starting),
+            Err(Error::DaemonStopping)
+        ));
     }
 
     #[test]

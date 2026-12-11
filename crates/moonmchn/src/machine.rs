@@ -62,10 +62,33 @@ pub trait Machine: Sized {
     /// `MachineLeftover`, because the engine still holds a machine under `name`.
     fn start(name: &str, spec: Spec, egress: &EgressEndpoint) -> Result<Self>;
 
+    /// Moves a stopped machine from the settings it last ran with, `from`, to `to`'s: its
+    /// mounts and resources. All or nothing: on an error the machine still holds `from`'s
+    /// settings.
+    ///
+    /// An engine that lists the mounts a machine holds removes those; one that cannot takes
+    /// away `from`'s.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the engine refuses the change or cannot be asked.
+    fn update(&self, from: &Spec, to: &Spec) -> Result<()>;
+
+    /// Powers on a machine that exists and is stopped, with its disk, and returns once the
+    /// guest accepts work. Unlike [`start`](Machine::start), it creates nothing. `egress` is
+    /// where the machine's gateway reaches the decider it asks about every flow, with the token
+    /// minted for this boot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the engine fails to boot the machine. Nothing is deleted then, and
+    /// the VM may be left alive: the caller stops it.
+    fn power_on(&self, egress: &EgressEndpoint) -> Result<()>;
+
     /// Reopens a handle to the machine `name`.
     ///
     /// A handle may open for a machine the engine no longer has; only
-    /// [`stop`](Machine::stop) confirms an absence.
+    /// [`stop`](Machine::stop) and [`delete`](Machine::delete) confirm an absence.
     ///
     /// # Errors
     ///
@@ -100,14 +123,23 @@ pub trait Machine: Sized {
     /// before the command ended; the command is then killed.
     fn exec(&self, command: &[String], timeout: Duration) -> Result<i32>;
 
-    /// Stops the machine and discards its disks.
+    /// Powers the machine off and keeps its disk, for a later [`power_on`](Machine::power_on).
+    /// A machine already stopped answers `Ok`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MachineNotFound` if the engine has no such machine. Any other error means the
+    /// machine may still run.
+    fn stop(&self) -> Result<()>;
+
+    /// Stops the machine and removes it with its disk.
     ///
     /// # Errors
     ///
     /// Returns `MachineNotFound` if the engine has no such machine: the one
     /// confirmation that a machine is gone. Any other error means the machine may
     /// still exist.
-    fn stop(self) -> Result<()>;
+    fn delete(self) -> Result<()>;
 }
 
 /// How an engine's gateway asks the daemon's decider about each flow a guest opens: the request
@@ -221,14 +253,29 @@ impl Spec {
         toml::to_string_pretty(self).map_err(Error::ConfigSerialization)
     }
 
-    /// Returns whether a machine booted with this spec answers `request`: every field is equal,
-    /// the image's name included, and the image's digest counts only when `request` names one.
-    /// A request that leaves it out asks for whatever content the machine was pinned to.
+    /// Returns whether a machine booted with this spec was created from the image `request`
+    /// names: the names are equal, and so are the digests when `request` names one. A request
+    /// that leaves the digest out asks for whatever content the machine was pinned to, so a
+    /// moved tag, or an archive rebuilt at the same path, still names the machine's image.
+    ///
+    /// A machine's image is fixed: `start` refuses a request that fails this check, whatever
+    /// the machine's state, before it asks the engine.
     #[must_use]
-    pub(crate) fn satisfies(&self, request: &Spec) -> bool {
+    pub(crate) fn names_the_image_of(&self, request: &Spec) -> bool {
         self.image.name == request.image.name
             && (request.image.digest.is_none() || self.image.digest == request.image.digest)
-            && self.mounts == request.mounts
+    }
+
+    /// Returns whether a machine booted with this spec runs with the settings of `request`: the
+    /// mounts, the resources and the egress lists are equal. The image is
+    /// [`Spec::names_the_image_of`]'s to compare.
+    ///
+    /// A running, starting or paused machine keeps its settings until it stops, so `start`
+    /// refuses one whose settings differ. A stopped machine takes the request's settings at its
+    /// next boot.
+    #[must_use]
+    pub(crate) fn has_the_settings_of(&self, request: &Spec) -> bool {
+        self.mounts == request.mounts
             && self.resources == request.resources
             && self.egress == request.egress
     }
@@ -288,11 +335,16 @@ pub enum State {
     Running,
     /// The machine is stopping.
     Stopping,
+    /// A `mchn delete` is deleting the machine with its disk. Only the daemon's claim on the
+    /// name reports it: no engine does.
+    Deleting,
     /// The engine is saving, or holds, the machine's execution for a later resume. `start`
     /// resumes it when the spec matches and refuses a different one; `stop` discards it.
     Paused,
-    /// The engine reports the machine dead: stopped, errored or deleted. Starting it
-    /// again boots it fresh.
+    /// The machine is powered off with its disk kept: `mchn start` boots it again.
+    Stopped,
+    /// The engine reports the machine errored or deleted. `mchn start` tries to boot it as it
+    /// is, with its disk, and a refusal names `mchn delete`, the way to remove it.
     Failed,
     /// The engine gave no usable answer: the machine may be missing, or the engine
     /// could not be asked. The daemon takes no action on this state.
@@ -305,7 +357,9 @@ impl fmt::Display for State {
             State::Starting => "starting",
             State::Running => "running",
             State::Stopping => "stopping",
+            State::Deleting => "deleting",
             State::Paused => "paused",
+            State::Stopped => "stopped",
             State::Failed => "failed",
             State::Unknown => "unknown",
         };
@@ -325,7 +379,9 @@ mod tests {
             (State::Starting, "starting"),
             (State::Running, "running"),
             (State::Stopping, "stopping"),
+            (State::Deleting, "deleting"),
             (State::Paused, "paused"),
+            (State::Stopped, "stopped"),
             (State::Failed, "failed"),
             (State::Unknown, "unknown"),
         ];
@@ -431,13 +487,9 @@ mod tests {
     }
 
     #[test]
-    fn satisfies_counts_the_digest_only_when_the_request_names_one() {
+    fn names_the_image_of_counts_the_digest_only_when_the_request_names_one() {
         let request = Spec {
             image: Image::parse("ghcr.io/org/name:latest").unwrap().into(),
-            resources: Resources {
-                cpus: Some(2),
-                ..Resources::default()
-            },
             ..Spec::default()
         };
         let pinned_to = |hex: &str| Spec {
@@ -449,12 +501,10 @@ mod tests {
         };
         let stored = pinned_to("a");
 
-        // A request that names no digest, or the stored one, asks for the same machine.
-        assert!(stored.satisfies(&request));
-        assert!(stored.satisfies(&pinned_to("a")));
-
-        // Another digest, another setting or another image asks for a different machine.
-        assert!(!stored.satisfies(&pinned_to("b")));
+        // A request that names no digest, or the stored one, names the machine's image, whatever
+        // its settings.
+        assert!(stored.names_the_image_of(&request));
+        assert!(stored.names_the_image_of(&pinned_to("a")));
         let more_cpus = Spec {
             resources: Resources {
                 cpus: Some(3),
@@ -462,11 +512,46 @@ mod tests {
             },
             ..request.clone()
         };
-        assert!(!stored.satisfies(&more_cpus));
+        assert!(stored.names_the_image_of(&more_cpus));
+
+        // Another digest, or another image, names another image.
+        assert!(!stored.names_the_image_of(&pinned_to("b")));
         let other_image = Spec {
             image: Image::parse("ghcr.io/org/other:latest").unwrap().into(),
             ..request.clone()
         };
-        assert!(!stored.satisfies(&other_image));
+        assert!(!stored.names_the_image_of(&other_image));
+    }
+
+    #[test]
+    fn has_the_settings_of_ignores_the_image() {
+        let stored = Spec {
+            image: ImageSpec {
+                name: Image::parse("ghcr.io/org/name:latest").unwrap(),
+                digest: Some(Digest::parse(&format!("sha256:{}", "a".repeat(64))).unwrap()),
+            },
+            resources: Resources {
+                cpus: Some(2),
+                ..Resources::default()
+            },
+            ..Spec::default()
+        };
+
+        // The same settings under another image: the image is `names_the_image_of`'s to compare.
+        let other_image = Spec {
+            image: Image::parse("ghcr.io/org/other:latest").unwrap().into(),
+            ..stored.clone()
+        };
+        assert!(stored.has_the_settings_of(&other_image));
+
+        // Another setting is other settings.
+        let more_cpus = Spec {
+            resources: Resources {
+                cpus: Some(3),
+                ..Resources::default()
+            },
+            ..stored.clone()
+        };
+        assert!(!stored.has_the_settings_of(&more_cpus));
     }
 }
