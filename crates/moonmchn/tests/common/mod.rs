@@ -24,8 +24,9 @@ use tempfile::TempDir;
 /// in parallel, so a test that reads it uses a machine name no other test uses.
 static EXECS: Mutex<Vec<(String, Vec<String>)>> = Mutex::new(Vec::new());
 
-/// Every binding `start` was given, with the machine's name, across the tests of one binary. They
-/// run in parallel, so a test that reads it uses a machine name no other test uses.
+/// Every binding `start` and `power_on` were given, with the machine's name, across the tests of
+/// one binary. They run in parallel, so a test that reads it uses a machine name no other test
+/// uses.
 static BINDINGS: Mutex<Vec<(String, EgressEndpoint)>> = Mutex::new(Vec::new());
 
 /// Every call to `start`, `update`, `power_on`, `stop` and `delete`, with the machine's name,
@@ -115,8 +116,8 @@ pub fn assert_announced(name: &str, reason: &str) {
     assert!(message.contains(reason), "{message:?}");
 }
 
-/// Returns the bindings `start` was given for the machine `name`, in order. They are collected,
-/// so the lock is free again before a caller's assertion can fail.
+/// Returns the bindings `start` and `power_on` were given for the machine `name`, in order. They
+/// are collected, so the lock is free again before a caller's assertion can fail.
 pub fn bindings(name: &str) -> Vec<EgressEndpoint> {
     BINDINGS
         .lock()
@@ -172,12 +173,29 @@ impl Machine for FakeMachine {
     }
 
     fn update(&self, _from: &Spec, _to: &Spec) -> Result<()> {
-        Ok(())
+        CALLS.lock().unwrap().push((self.name.clone(), "update"));
+
+        match self.name.as_str() {
+            // `picky`'s settings are ones the engine refuses, and the engine no longer holds
+            // `lost`: its status read in `update` fails first.
+            "picky" | "lost" => Err(engine(&self.name)),
+            _ => Ok(()),
+        }
     }
 
-    fn power_on(&self, _egress: &EgressEndpoint) -> Result<()> {
+    fn power_on(&self, egress: &EgressEndpoint) -> Result<()> {
+        // Recorded before anything else, a failed boot included, as in `start`.
+        BINDINGS
+            .lock()
+            .unwrap()
+            .push((self.name.clone(), egress.clone()));
+
         CALLS.lock().unwrap().push((self.name.clone(), "power_on"));
-        Ok(())
+
+        match self.name.as_str() {
+            "stuck" | "jammed" | "broken" => Err(engine(&self.name)),
+            _ => Ok(()),
+        }
     }
 
     fn attach(name: &str) -> Result<Self> {
@@ -191,10 +209,13 @@ impl Machine for FakeMachine {
             "hung" => hang(),
             "flaky" => return Err(engine("flaky")),
             "ghost" => State::Unknown,
-            "wreck" | "dead" => State::Failed,
+            // `broken` fails `power_on`, and `lost` fails `update`.
+            "wreck" | "dead" | "broken" | "lost" => State::Failed,
             "frozen" => State::Paused,
             // Powered off with its disk kept. Each test takes a name of its own, such as
-            // `dormant-delete`, since the calls it checks are logged by name.
+            // `dormant-delete`, since the calls it checks are logged by name. `picky` fails
+            // `update`, `stuck` fails `power_on`, and `jammed` fails `power_on` and `stop`.
+            "picky" | "stuck" | "jammed" => State::Stopped,
             name if name.starts_with("dormant") => State::Stopped,
             _ => State::Running,
         };
@@ -225,7 +246,12 @@ impl Machine for FakeMachine {
     }
 
     fn stop(&self) -> Result<()> {
-        Ok(())
+        CALLS.lock().unwrap().push((self.name.clone(), "stop"));
+
+        match self.name.as_str() {
+            "jammed" => Err(engine("jammed")),
+            _ => Ok(()),
+        }
     }
 
     fn delete(self) -> Result<()> {

@@ -146,7 +146,10 @@ because the engine would resolve it against the daemon's working directory,
 wherever `daemon start` ran. Moon MCHN mounts no remote source, and a URL such
 as `s3://bucket/prefix` is no absolute path, so `mchn start` rejects it too.
 A host mount is a live view of that directory, so the guest reads the host's
-own files, and writes them unless the mount is `read_only`.
+own files, and writes them unless the mount is `read_only`. At each start the
+daemon resolves every source to its real path, following symbolic links, and the
+record holds that path, as the engine does. A source that does not exist is
+refused: `failed to access <path>`, naming the source as written.
 
 `[egress]` decides which hosts a machine's guest may reach (see [Egress](#egress)),
 with two lists of patterns, `allow` and `deny`. A pattern is one of:
@@ -625,7 +628,8 @@ smolmachines the engine refuses the host's loopback on its own too, so the gatew
 
 The lists are the ones in the machine's spec, which `mchn start` took from
 `config.toml`; a running machine keeps them until `mchn stop` (see
-[Lifecycle](#lifecycle)).
+[Lifecycle](#lifecycle)). Each start of a stopped machine takes them from
+`config.toml` again, with a new token, and the last boot's token answers for nothing.
 
 Each machine has a token of its own, 32 random bytes drawn when it boots, kept in hex in
 its record (see [Records](#records)) and in the daemon's memory, and handed to the engine
@@ -696,7 +700,7 @@ The machine commands, `mchn start`, `stop`, `delete`, `status`, `list`, `exec` a
 | `mchn delete x`, for an unknown name | `Machine x not found` | 0 |
 | `mchn delete x`, for a running, starting or paused machine | ``error: machine x is running; run `mchn stop x` first, or pass `--force` `` | 1 |
 | `mchn delete x --force` | the stop announcement inside the machine, then `Machine x deleted`; the engine is not asked | 0 |
-| `mchn status x` | `running (pid N)`, `starting`, `stopping`, `deleting`, `paused`, `failed` or `unknown` | 0 |
+| `mchn status x` | `running (pid N)`, `starting`, `stopping`, `deleting`, `paused`, `stopped`, `failed` or `unknown` | 0 |
 | `mchn status --extended x` | the block below | 0 |
 | `mchn list` | one `x  running (pid N)` line per machine, sorted by name; nothing when there are none | 0 |
 | `mchn exec x -- <command>…` | whatever the command prints; see [Sessions](#sessions) | the command's |
@@ -705,12 +709,16 @@ The machine commands, `mchn start`, `stop`, `delete`, `status`, `list`, `exec` a
 | `mchn start Alpha` | `error: invalid machine name "Alpha": use lowercase letters, digits, '_', '.' and '-', starting with a letter or digit` | 1 |
 | `mchn start x`, with a bad pattern in `[egress]`, such as `allow = ["foo bar"]` or `deny = ["*"]` | `error: failed to parse …/config.toml as TOML: …`, naming the pattern and its rule: `invalid egress pattern "foo bar": labels contain letters, digits and '-', and cannot be empty` | 1 |
 | `mchn start x`, with a relative mount source such as `./data` | `error: invalid mount source "./data": a host directory must be an absolute path` | 1 |
+| `mchn start x`, with a mount source that does not exist, such as `/host/gone` | `error: failed to access /host/gone` | 1 |
 | `mchn start x --image alpine`, a reference without its registry host | `error: invalid image "alpine": a registry reference must start with its registry host` | 1 |
 | `mchn start x --image -` | `error: invalid image "-": an image on stdin is not supported; pass the archive's path` | 1 |
 | `mchn start x --image ./rootfs/`, a directory | `error: invalid image "./rootfs/": a local image must be a docker save archive file` | 1 |
 | `mchn start x --image ghcr.io/org/private:tag`, a private image | `error: failed to resolve image ghcr.io/org/private:tag: 403 Forbidden from https://ghcr.io/token: …`; see [Images](#images) | 1 |
-| `mchn start x`, for a record the engine cannot report | ``error: the engine cannot report machine x; retry, or run `mchn machine stop x` to discard it`` | 1 |
-| `mchn start x`, running or paused with a different configuration, `[egress]` included, or image | ``error: machine x is running with a different configuration; run `mchn machine stop x` to discard it, then start it again`` | 1 |
+| `mchn start x`, for a record the engine cannot report | ``error: the engine cannot report machine x; retry, or run `mchn delete x` to discard it`` | 1 |
+| `mchn start x`, for a record that is empty or does not parse | ``error: the record of machine x cannot be read; run `mchn delete x` to remove the machine`` | 1 |
+| `mchn start x --image <other>`, or a request pinning another digest, for a machine created from another image | ``error: machine x was created from <image>; run `mchn delete x` to start it from another image`` | 1 |
+| `mchn start x`, running or paused with other mounts, resources or `[egress]` | ``error: machine x is running with a different configuration; run `mchn stop x`, then start it again`` | 1 |
+| `mchn start x`, for a machine the engine reports `failed`, when booting it fails | ``error: machine x failed to start: <the engine's error>; run `mchn delete x` to remove it`` | 1 |
 | `mchn start`, `stop`, `delete`, `exec` or `shell` on `x` while another client starts, stops or deletes `x` | `error: machine x is starting`, `stopping` or `deleting` | 1 |
 | `mchn exec x` without `--` and a command | clap's usage error | 2 |
 | `mchn exec` or `mchn shell`, when the machine stops during the session | the announcement, then the session ends; see [Lifecycle](#lifecycle) | 129 |
@@ -777,10 +785,13 @@ is pulled by that digest, with no request to resolve it, and an archive whose im
 id differs, or a reference that names another digest, is refused before anything is
 written: `image <image> holds sha256:…, but the spec pins sha256:…`.
 
-A machine that exists is never resolved again: `mchn start` on it compares its
-spec with the request, every field but the digest, which counts only when the
-request names one. So it needs no network and treats a moved tag as the same
-machine. `mchn stop` then `mchn start` boots the tag's new content.
+A machine's image is fixed, and a machine that exists is never resolved again:
+`mchn start` on it checks the request's image against its record, the name and,
+when the request names one, the digest, before it asks the engine. Another image
+is refused, whatever the machine's state, and `mchn delete` is the way to start
+the name from another one. So a start of a machine that exists needs no network
+and reads no archive: a moved tag, or an archive rebuilt or removed, boots the
+recorded content. `mchn stop` then `mchn start` boots the tag's new content.
 
 The daemon asks registries anonymously, over `https`, redirects and token endpoints
 included: a plain `http` URL fails before any request goes out, since the digest the
@@ -823,8 +834,9 @@ command's. `shell` opens a login shell, `sh -l`, with a terminal.
 | `stopping` | a `mchn stop` is destroying it, or the engine reports it stopping |
 | `deleting` | a `mchn delete` is deleting it with its disk; only the daemon reports it, no engine does |
 | `paused` | the engine is saving or holds its execution for a later resume. `mchn start` resumes it when the configuration matches and refuses a different one; `mchn stop` discards it |
-| `failed` | the engine reports it dead: stopped, errored or deleted. `mchn start` deletes it and boots it fresh |
-| `unknown` | the engine gave no usable answer: the machine may be missing, or the engine could not be asked. Nothing acts on it: `mchn start` refuses, and `mchn stop` asks the engine to confirm |
+| `stopped` | the engine reports it powered off with its disk kept, as a killed VM or a host reboot leaves it. `mchn start` boots it with its disk, the request's settings and a new egress token; a refused boot leaves it stopped |
+| `failed` | the engine reports it errored or deleted. `mchn start` tries to boot it as it is, with its disk; a refusal prints the engine's error and names `mchn delete` |
+| `unknown` | the engine gave no usable answer: the machine may be missing, or the engine could not be asked. Nothing acts on it: `mchn start` refuses and names `mchn delete`, and `mchn stop` asks the engine to confirm |
 
 ### Lifecycle
 
@@ -842,7 +854,7 @@ every machine is: `mchn start` reports the engine's refusal,
 
 Every machine gets its egress token when it boots: the daemon draws it, writes it into
 the record before the engine starts the machine, and answers for it from then on (see
-[Egress](#egress)). A boot that fails removes the record, and `mchn stop` or
+[Egress](#egress)). A new machine's boot that fails removes the record, and `mchn stop` or
 `mchn delete` removes it once the machine is gone; either way the daemon stops
 answering for the token.
 
@@ -985,9 +997,9 @@ published outside this repository, for `linux/arm64` and `linux/amd64`, and name
   unobserved until the next `daemon start`, whose `mchn list` shows them again
   from their records.
 - After a reboot, or a crash that took the machines down, their records remain.
-  `mchn list` keeps showing them, as `failed` when the engine reports them dead
-  and as `unknown` when it cannot report them, until `mchn stop <name>` confirms
-  each with the engine and removes the record. Until then `mchn exec` and
+  `mchn list` shows them `stopped`, or `unknown` when the engine cannot report
+  them, and `mchn start <name>` boots each with its disk. Until then their records
+  still say `on`: `daemon stop` counts them as running, and `mchn exec` and
   `mchn shell` resolve such a record and fail at the engine, with its message.
 - A private image cannot be resolved, since the daemon asks registries anonymously.
   Boot it by its digest, with the engine's registries file holding the credentials

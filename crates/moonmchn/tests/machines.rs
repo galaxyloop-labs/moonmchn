@@ -99,18 +99,14 @@ fn start_refuses_a_different_configuration() {
     client.machine_start("alpha", spec()).unwrap();
     let marker = read_marker(dir.path(), "alpha");
 
-    // Other resources, another image, or another egress list make another spec. The last
-    // never re-lists the running machine's flows: the marker, its token included, stays as is.
+    // Other resources or another egress list make other settings. The last never re-lists the
+    // running machine's flows: the marker, its token included, stays as is.
     let others = [
         Spec {
             resources: Resources {
                 cpus: Some(1),
                 ..Resources::default()
             },
-            ..spec()
-        },
-        Spec {
-            image: Image::parse("ghcr.io/org/other:latest").unwrap().into(),
             ..spec()
         },
         Spec {
@@ -126,7 +122,7 @@ fn start_refuses_a_different_configuration() {
 
         assert_eq!(
             message,
-            "machine alpha is running with a different configuration; run `mchn machine stop alpha` to discard it, then start it again"
+            "machine alpha is running with a different configuration; run `mchn stop alpha`, then start it again"
         );
         assert_eq!(read_marker(dir.path(), "alpha"), marker);
     }
@@ -272,9 +268,11 @@ fn start_refuses_a_request_pinning_another_digest() {
 
     let other = pin(spec(), &format!("sha256:{}", "a".repeat(64)));
 
-    assert_eq!(
-        error_message(client.machine_start("alpha", other)),
-        "machine alpha is running with a different configuration; run `mchn machine stop alpha` to discard it, then start it again"
+    // Another digest is another image. The text is `start_refuses_another_image`'s to pin.
+    let message = error_message(client.machine_start("alpha", other));
+    assert!(
+        message.starts_with("machine alpha was created from "),
+        "{message}"
     );
     assert_eq!(spec_in(dir.path(), "alpha"), pinned());
     // The digest the machine is pinned to asks for the same machine.
@@ -402,15 +400,192 @@ fn concurrent_operations_on_one_name_are_refused() {
 }
 
 #[test]
-fn start_heals_a_dead_machine() {
+fn start_boots_a_stopped_machine_with_its_disk() {
+    let (dir, client) = daemon();
+    // `MARKER` says `on`, with the token of its last boot, as a host reboot leaves a record.
+    write_marker(dir.path(), "dormant-boot");
+
+    let started = client.machine_start("dormant-boot", spec()).unwrap();
+
+    // The fake reports a `dormant` machine stopped even after a boot, so only the variant
+    // counts.
+    assert!(matches!(started, MachineStart::Started(_)), "{started:?}");
+    // A boot through `start` would create a new machine, and a `delete` would take its disk.
+    assert_eq!(common::calls("dormant-boot"), ["update", "power_on"]);
+    // The request's 2 CPUs, and the record's digest: a new pin would give `f` 64 times.
+    assert_eq!(
+        spec_in(dir.path(), "dormant-boot"),
+        pin(spec(), &format!("sha256:{}", "a".repeat(64)))
+    );
+    // A new token, and the one binding the boot was given carries it.
+    let token = common::token_in(dir.path(), "dormant-boot");
+    assert_ne!(token, "0123456789abcdef".repeat(4));
+    let bindings = common::bindings("dormant-boot");
+    assert_eq!(bindings.len(), 1, "{bindings:?}");
+    assert_eq!(bindings[0].token, token);
+}
+
+#[test]
+fn a_start_turns_an_off_record_on() {
+    let (dir, client) = daemon();
+    fs::write(common::marker(dir.path(), "dormant-off"), STOPPED_MARKER).unwrap();
+
+    let started = client.machine_start("dormant-off", spec()).unwrap();
+
+    assert!(matches!(started, MachineStart::Started(_)), "{started:?}");
+    // Every other restart test begins from a record that is `on`.
+    assert_eq!(power_in(dir.path(), "dormant-off"), "on");
+}
+
+#[test]
+fn a_restart_never_reads_the_image_again() {
+    let (dir, client) = daemon();
+    let archive = Spec {
+        image: Image::parse("/abs/guest.tar").unwrap().into(),
+        ..spec()
+    };
+    let pinned = pin(archive.clone(), &format!("sha256:{}", "a".repeat(64)));
+    fs::write(
+        common::marker(dir.path(), "dormant-archive"),
+        marker_text(&pinned),
+    )
+    .unwrap();
+
+    // The fake reads `sha256:` and `f` 64 times from any archive, so a restart that read it
+    // again would be refused: the archive no longer holds what the record pins.
+    let started = client.machine_start("dormant-archive", archive).unwrap();
+
+    assert!(matches!(started, MachineStart::Started(_)), "{started:?}");
+    assert_eq!(spec_in(dir.path(), "dormant-archive"), pinned);
+}
+
+#[test]
+fn start_boots_a_failed_machine_as_it_is() {
     let (dir, client) = daemon();
     write_marker(dir.path(), "dead");
 
     let started = client.machine_start("dead", spec()).unwrap();
 
     // The fake reports `dead` as failed even after a boot, so only the variant counts.
-    assert!(matches!(started, MachineStart::Started(_)));
-    assert_eq!(spec_in(dir.path(), "dead"), pinned());
+    assert!(matches!(started, MachineStart::Started(_)), "{started:?}");
+    assert_eq!(common::calls("dead"), ["update", "power_on"]);
+}
+
+#[test]
+fn a_refused_update_leaves_the_record_untouched() {
+    let (dir, client) = daemon();
+    // The fake's engine refuses `picky`'s new settings.
+    write_marker(dir.path(), "picky");
+
+    assert_eq!(
+        error_message(client.machine_start("picky", spec())),
+        "the engine failed: picky"
+    );
+    assert_eq!(read_marker(dir.path(), "picky"), MARKER);
+    assert_eq!(common::calls("picky"), ["update"]);
+    let bindings = common::bindings("picky");
+    assert!(bindings.is_empty(), "{bindings:?}");
+}
+
+#[test]
+fn a_refused_restart_leaves_the_machine_stopped() {
+    let (dir, client) = daemon();
+    // The fake's engine takes `stuck`'s new settings and refuses to boot it.
+    write_marker(dir.path(), "stuck");
+
+    assert_eq!(
+        error_message(client.machine_start("stuck", spec())),
+        "the engine failed: stuck"
+    );
+    assert_eq!(common::calls("stuck"), ["update", "power_on", "stop"]);
+    // The engine holds the request's settings now, and so does the record.
+    assert_eq!(power_in(dir.path(), "stuck"), "off");
+    assert_eq!(spec_in(dir.path(), "stuck").resources.cpus, Some(2));
+}
+
+#[test]
+fn a_restart_that_cannot_be_stopped_keeps_its_token() {
+    let (dir, client) = daemon();
+    // The fake's engine refuses to boot `jammed`, then to stop it.
+    write_marker(dir.path(), "jammed");
+
+    // The restart's error, not the stop's.
+    assert_eq!(
+        error_message(client.machine_start("jammed", spec())),
+        "the engine failed: jammed"
+    );
+    // The machine may be running, so the record stays `on` with the new boot's token.
+    assert_eq!(power_in(dir.path(), "jammed"), "on");
+    assert_eq!(spec_in(dir.path(), "jammed").resources.cpus, Some(2));
+    assert_ne!(
+        common::token_in(dir.path(), "jammed"),
+        "0123456789abcdef".repeat(4)
+    );
+}
+
+#[test]
+fn a_failed_machine_that_will_not_boot_names_delete() {
+    let (dir, client) = daemon();
+    // The fake reports `broken` failed, and refuses to boot it.
+    write_marker(dir.path(), "broken");
+
+    assert_eq!(
+        error_message(client.machine_start("broken", spec())),
+        "machine broken failed to start: the engine failed: broken; run `mchn delete broken` to remove it"
+    );
+
+    // The engine no longer holds `lost`: the start fails in `update`, ahead of the boot.
+    write_marker(dir.path(), "lost");
+
+    let message = error_message(client.machine_start("lost", spec()));
+
+    assert!(message.contains("`mchn delete lost`"), "{message}");
+    assert_eq!(read_marker(dir.path(), "lost"), MARKER);
+    assert_eq!(common::calls("lost"), ["update"]);
+}
+
+#[test]
+fn start_refuses_another_image() {
+    let (dir, client) = daemon();
+    client.machine_start("alpha", spec()).unwrap();
+    let other = Spec {
+        image: Image::parse("ghcr.io/org/other:latest").unwrap().into(),
+        ..spec()
+    };
+
+    assert_eq!(
+        error_message(client.machine_start("alpha", other.clone())),
+        "machine alpha was created from ghcr.io/org/name:latest; run `mchn delete alpha` to start it from another image"
+    );
+
+    // A stopped machine is refused too, from its record alone: the engine is never asked.
+    write_marker(dir.path(), "dormant-image");
+
+    let message = error_message(client.machine_start("dormant-image", other));
+
+    assert!(
+        message.starts_with("machine dormant-image was created from "),
+        "{message}"
+    );
+    assert_eq!(read_marker(dir.path(), "dormant-image"), MARKER);
+    let calls = common::calls("dormant-image");
+    assert!(calls.is_empty(), "{calls:?}");
+}
+
+#[test]
+fn a_record_that_cannot_be_read_refuses_start() {
+    let (dir, client) = daemon();
+
+    // A record that does not parse, then an empty one.
+    for text in ["cpus = [", ""] {
+        fs::write(common::marker(dir.path(), "dormant-blank"), text).unwrap();
+
+        assert_eq!(
+            error_message(client.machine_start("dormant-blank", spec())),
+            "the record of machine dormant-blank cannot be read; run `mchn delete dormant-blank` to remove the machine",
+            "{text:?}"
+        );
+    }
 }
 
 #[test]
@@ -424,7 +599,7 @@ fn start_refuses_a_machine_the_engine_cannot_report() {
 
     assert_eq!(
         error_message(client.machine_start("ghost", spec())),
-        "the engine cannot report machine ghost; retry, or run `mchn machine stop ghost` to discard it"
+        "the engine cannot report machine ghost; retry, or run `mchn delete ghost` to discard it"
     );
     assert_eq!(read_marker(dir.path(), "ghost"), MARKER);
 }
@@ -466,9 +641,11 @@ fn start_refuses_a_paused_machine_with_a_different_configuration() {
     // `MARKER` sets `cpus = 1`, and `spec()` sets `cpus = 2`.
     write_marker(dir.path(), "frozen");
 
-    assert_eq!(
-        error_message(client.machine_start("frozen", spec())),
-        "machine frozen is running with a different configuration; run `mchn machine stop frozen` to discard it, then start it again"
+    // The text is `start_refuses_a_different_configuration`'s to pin.
+    let message = error_message(client.machine_start("frozen", spec()));
+    assert!(
+        message.starts_with("machine frozen is running with a different configuration;"),
+        "{message}"
     );
     assert_eq!(read_marker(dir.path(), "frozen"), MARKER);
 }
@@ -495,7 +672,7 @@ fn a_failed_rollback_keeps_the_record() {
 
     assert_eq!(
         error_message(client.machine_start("wreck", spec())),
-        "the engine failed to boot wreck: boom; deleting it failed too: stuck; run `mchn machine stop wreck`"
+        "the engine failed to boot wreck: boom; deleting it failed too: stuck; run `mchn delete wreck`"
     );
     assert_eq!(spec_in(dir.path(), "wreck"), pinned());
     assert_eq!(
@@ -571,10 +748,11 @@ fn start_rejects_a_relative_mount_source() {
         r#"invalid mount source "s3://bucket/prefix": a host directory must be an absolute path"#
     );
 
-    // The rule's boundary: an absolute host directory passes. The fake engine ignores the spec,
-    // so the start succeeds.
+    // The rule's boundary: an absolute host directory passes. It must exist, since the daemon
+    // resolves it; the fake engine ignores the spec, so the start succeeds.
+    let host = tempfile::tempdir().unwrap();
     let valid = Spec {
-        mounts: vec![mount("/host/data", "/data")],
+        mounts: vec![mount(host.path().to_str().unwrap(), "/data")],
         ..spec()
     };
     assert_eq!(
@@ -601,12 +779,16 @@ fn an_unwritable_marker_leaves_nothing_in_flight() {
 #[test]
 fn accepts_a_large_spec() {
     let (_dir, client) = daemon();
-    // 30 mounts of 60-character paths make a request over 4 KiB.
+    // One host directory that exists, since the daemon resolves every source, named by its real
+    // path, so the record holds the request as it is.
+    let host = tempfile::tempdir().unwrap();
+    let source = fs::canonicalize(host.path()).unwrap();
+    // 30 mounts with 120-character targets make a request over 4 KiB.
     let large = Spec {
         mounts: (0..30)
             .map(|i| Mount {
-                source: format!("/host/{i:054}"),
-                target: format!("/guest/{i:053}"),
+                source: source.to_str().unwrap().to_string(),
+                target: format!("/guest/{i:0113}"),
                 read_only: false,
             })
             .collect(),
@@ -620,6 +802,45 @@ fn accepts_a_large_spec() {
         client.machine_status("large").unwrap().marker,
         Some(pin(large, &format!("sha256:{}", "f".repeat(64))))
     );
+}
+
+#[test]
+fn a_host_mount_is_recorded_by_its_real_path() {
+    let (dir, client) = daemon();
+    let host = tempfile::tempdir().unwrap();
+    fs::create_dir(host.path().join("real")).unwrap();
+    std::os::unix::fs::symlink(host.path().join("real"), host.path().join("link")).unwrap();
+    let linked = Spec {
+        mounts: vec![mount(
+            host.path().join("link").to_str().unwrap(),
+            "/workspace",
+        )],
+        ..spec()
+    };
+
+    client.machine_start("alpha", linked).unwrap();
+
+    // The engine stores a mount by its real path, and removes one only by that path.
+    let real = fs::canonicalize(host.path()).unwrap().join("real");
+    assert_eq!(
+        spec_in(dir.path(), "alpha").mounts,
+        [mount(real.to_str().unwrap(), "/workspace")]
+    );
+}
+
+#[test]
+fn a_mount_source_that_is_gone_is_refused() {
+    let (dir, client) = daemon();
+    let gone = Spec {
+        mounts: vec![mount("/host/gone", "/workspace")],
+        ..spec()
+    };
+
+    assert_eq!(
+        error_message(client.machine_start("alpha", gone)),
+        "failed to access /host/gone"
+    );
+    assert!(!common::marker(dir.path(), "alpha").exists());
 }
 
 #[test]
@@ -1490,6 +1711,12 @@ fn marker_text(spec: &Spec) -> String {
 /// Reads the marker of `name`.
 fn read_marker(dir: &Path, name: &str) -> String {
     fs::read_to_string(common::marker(dir, name)).unwrap()
+}
+
+/// The `power` of the marker of `name`, as written: `on` or `off`.
+fn power_in(dir: &Path, name: &str) -> String {
+    let marker: toml::Table = read_marker(dir, name).parse().unwrap();
+    marker["power"].as_str().unwrap().to_string()
 }
 
 /// The spec in the marker of `name`: its `[spec]` table, read as a `Spec`.

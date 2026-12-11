@@ -44,7 +44,7 @@ pub enum Error {
     },
     /// The engine cannot report the machine.
     #[error(
-        "the engine cannot report machine {name}; retry, or run `mchn machine stop {name}` to discard it"
+        "the engine cannot report machine {name}; retry, or run `mchn delete {name}` to discard it"
     )]
     MachineUnknown {
         /// The machine's name.
@@ -63,9 +63,38 @@ pub enum Error {
     },
     /// The machine is running with a different configuration than requested.
     #[error(
-        "machine {name} is running with a different configuration; run `mchn machine stop {name}` to discard it, then start it again"
+        "machine {name} is running with a different configuration; run `mchn stop {name}`, then start it again"
     )]
     MachineConfigMismatch {
+        /// The machine's name.
+        name: String,
+    },
+    /// The request names another image than the one the machine was created from. A machine's
+    /// image is fixed: another image needs another machine.
+    #[error(
+        "machine {name} was created from {image}; run `mchn delete {name}` to start it from another image"
+    )]
+    MachineImageMismatch {
+        /// The machine's name.
+        name: String,
+        /// The image the machine was created from, as its record names it.
+        image: String,
+    },
+    /// The engine reported the machine failed, and booting it as it is failed too: in
+    /// `Machine::update` or in `Machine::power_on`.
+    #[error("machine {name} failed to start: {message}; run `mchn delete {name}` to remove it")]
+    MachineFailed {
+        /// The machine's name.
+        name: String,
+        /// The text of the error that refused the boot.
+        message: String,
+    },
+    /// The machine's record is empty or does not parse, so `start` cannot tell what the machine
+    /// holds.
+    #[error(
+        "the record of machine {name} cannot be read; run `mchn delete {name}` to remove the machine"
+    )]
+    MachineRecordUnreadable {
         /// The machine's name.
         name: String,
     },
@@ -103,7 +132,7 @@ pub enum Error {
     },
     /// The engine failed to boot a machine, and deleting it failed too.
     #[error(
-        "the engine failed to boot {name}: {boot}; deleting it failed too: {cleanup}; run `mchn machine stop {name}`"
+        "the engine failed to boot {name}: {boot}; deleting it failed too: {cleanup}; run `mchn delete {name}`"
     )]
     MachineLeftover {
         /// The machine's name.

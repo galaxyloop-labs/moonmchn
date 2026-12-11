@@ -294,7 +294,9 @@ fn cleanup_failed_boot(machine: &SdkMachine, name: &str, boot: &smolmachines::Er
 /// Maps a smolmachines `MachineState` to a Moon MCHN `State`.
 fn state(machine_state: MachineState) -> State {
     match machine_state {
-        MachineState::Stopped | MachineState::Error | MachineState::Deleted => State::Failed,
+        // A stopped machine keeps its disk, and `start` boots it again.
+        MachineState::Stopped => State::Stopped,
+        MachineState::Error | MachineState::Deleted => State::Failed,
         // The engine is saving the machine's execution (`Pausing`) or holds it (`Paused`) for a
         // later resume: `start` resumes it, and `stop` discards it.
         MachineState::Pausing | MachineState::Paused => State::Paused,
@@ -932,9 +934,9 @@ mod tests {
     }
 
     #[test]
-    fn state_mapping_separates_dead_from_unknown() {
+    fn state_mapping_tells_stopped_from_failed_and_unknown() {
         let mapping = vec![
-            (MachineState::Stopped, State::Failed),
+            (MachineState::Stopped, State::Stopped),
             (MachineState::Pausing, State::Paused),
             (MachineState::Paused, State::Paused),
             (MachineState::Error, State::Failed),
