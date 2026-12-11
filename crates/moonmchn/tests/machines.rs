@@ -1011,7 +1011,7 @@ fn delete_removes_a_stopped_machine() {
 }
 
 #[test]
-fn delete_refuses_a_running_machine() {
+fn delete_refuses_a_running_or_paused_machine() {
     let (dir, client) = daemon();
     client.machine_start("busy", spec()).unwrap();
 
@@ -1021,6 +1021,13 @@ fn delete_refuses_a_running_machine() {
     );
     assert_eq!(spec_in(dir.path(), "busy"), pinned());
     assert!(!common::calls("busy").contains(&"delete"));
+
+    // The fake reports `frozen` paused: its saved execution is someone's work, as a running
+    // machine is.
+    write_marker(dir.path(), "frozen");
+    assert!(client.machine_delete("frozen", false).is_err());
+    assert_eq!(read_marker(dir.path(), "frozen"), MARKER);
+    assert!(!common::calls("frozen").contains(&"delete"));
 }
 
 #[test]
