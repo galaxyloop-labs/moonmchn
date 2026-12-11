@@ -66,8 +66,8 @@ pub trait Machine: Sized {
     /// mounts and resources. All or nothing: on an error the machine still holds `from`'s
     /// settings.
     ///
-    /// `from` names the mounts to take away, for an engine that cannot list the ones a machine
-    /// holds.
+    /// An engine that lists the mounts a machine holds removes those; one that cannot takes
+    /// away `from`'s.
     ///
     /// # Errors
     ///

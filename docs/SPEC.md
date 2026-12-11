@@ -330,10 +330,12 @@ which the CLI runs in place of itself. The adapter also exposes
 implementations. These are functions because both configuration and SDK types
 are foreign to the adapter crate under Rust's orphan rules.
 
-For a machine that exists, `update` reads the sizes of its disks from
-`smolvm machine status --name <name> --json`, where `null` stands for the engine's
-default, 20 GiB of storage and 10 GiB of overlay. Then one `smolvm machine update`
-call removes every mount of `from`, adds every mount of `to`, sets `to`'s CPUs and
+For a machine that exists, `update` reads the sizes of its disks and the mounts it
+holds from `smolvm machine status --name <name> --json`: `null` stands for the
+engine's default size, 20 GiB of storage and 10 GiB of overlay, and `shared_folders`
+lists each mount by the real path the engine stored. Then one `smolvm machine update`
+call removes every mount the engine listed, so a mount the record missed goes too,
+adds every mount of `to`, sets `to`'s CPUs and
 memory, turns the GPU on or off when that setting changed, and grows a disk only when
 `to` asks for more than the engine holds, since the engine refuses to shrink one. A
 CPU count or memory that `from` set and `to` leaves unset goes back to the engine's

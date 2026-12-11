@@ -207,9 +207,14 @@ impl machine::Machine for Machine {
             ],
         )?;
         let held = engine_disks(&status)?;
+        let held_mounts = engine_mounts(&status)?;
 
         // One update applies all changes together; a failed status read changes nothing.
-        run_engine(&engine_cli, &update_args(name, from, to, held)).map(|_| ())
+        run_engine(
+            &engine_cli,
+            &update_args(name, from, to, held, &held_mounts),
+        )
+        .map(|_| ())
     }
 
     fn power_on(&self, egress: &EgressEndpoint) -> Result<()> {
@@ -462,18 +467,26 @@ struct Disks {
 }
 
 /// Returns the engine's `machine update` arguments that move the stopped machine `name` from
-/// `from`'s settings to `to`'s, `held` being the disks the engine holds.
+/// `from`'s settings to `to`'s, `held` being the disks the engine holds and `held_mounts` its
+/// mounts, as `engine_mounts` reads them.
 ///
-/// - Every mount of `from` is removed first, in `from`'s order, then every mount of `to` is
-///   added, in `to`'s order. The engine applies the removals before the additions, so a mount
-///   in both specs is taken away and added back.
+/// - Every mount in `held_mounts` is removed first, then every mount of `to` is added, in
+///   `to`'s order. The engine applies the removals before the additions, so a mount in both is
+///   taken away and added back, and the machine ends with `to`'s mounts alone, even one the
+///   record of `from` missed, such as after an update whose record was never written.
 /// - Then the resources. `--cpus` and `--mem` when `to` sets them, and with the engine's
 ///   default when `to` drops one that `from` set: the engine keeps a value the call leaves
 ///   out, and a new machine from `to` would get the default. `--gpu` or `--no-gpu` when the
 ///   GPU setting changed. `--storage` or `--overlay` only when `to` asks for a larger disk
 ///   than `held`: the engine refuses a smaller disk, and with it the whole call.
 #[must_use]
-fn update_args(name: &str, from: &machine::Spec, to: &machine::Spec, held: Disks) -> Vec<String> {
+fn update_args(
+    name: &str,
+    from: &machine::Spec,
+    to: &machine::Spec,
+    held: Disks,
+    held_mounts: &[String],
+) -> Vec<String> {
     let mut args = vec![
         MACHINE.to_string(),
         UPDATE.to_string(),
@@ -481,22 +494,20 @@ fn update_args(name: &str, from: &machine::Spec, to: &machine::Spec, held: Disks
         name.to_string(),
     ];
 
-    for (flag, mounts) in [
-        (REMOVE_VOLUME_FLAG, &from.mounts),
-        (VOLUME_FLAG, &to.mounts),
-    ] {
-        for mount in mounts {
-            let suffix = if mount.read_only {
-                READ_ONLY_SUFFIX
-            } else {
-                ""
-            };
-            args.push(flag.to_string());
-            args.push(format!(
-                "{}{MOUNT_SEPARATOR}{}{suffix}",
-                mount.source, mount.target
-            ));
-        }
+    for mount in held_mounts {
+        args.extend([REMOVE_VOLUME_FLAG.to_string(), mount.clone()]);
+    }
+    for mount in &to.mounts {
+        let suffix = if mount.read_only {
+            READ_ONLY_SUFFIX
+        } else {
+            ""
+        };
+        args.push(VOLUME_FLAG.to_string());
+        args.push(format!(
+            "{}{MOUNT_SEPARATOR}{}{suffix}",
+            mount.source, mount.target
+        ));
     }
 
     let cpus = match (from.resources.cpus, to.resources.cpus) {
@@ -540,10 +551,7 @@ fn update_args(name: &str, from: &machine::Spec, to: &machine::Spec, held: Disks
 /// Returns `Error::Engine` when the answer does not parse, or when a size overflows a
 /// `ByteSize`.
 fn engine_disks(status_json: &str) -> Result<Disks> {
-    let status: serde_json::Value =
-        serde_json::from_str(status_json).map_err(|error| Error::Engine {
-            message: format!("read machine status: {error}"),
-        })?;
+    let status = read_status(status_json)?;
     let size = |key: &str, default| {
         let value = status.get(key).ok_or_else(|| Error::Engine {
             message: format!("machine status has no {key}"),
@@ -562,6 +570,49 @@ fn engine_disks(status_json: &str) -> Result<Disks> {
     Ok(Disks {
         storage: size("storage_gb", DEFAULT_STORAGE_SIZE)?,
         overlay: size("overlay_gb", DEFAULT_OVERLAY_SIZE)?,
+    })
+}
+
+/// Reads the mounts a machine holds from the engine's `machine status --json` answer, its
+/// `shared_folders`, each written `HOST:GUEST` as `--remove-volume` takes it. The engine
+/// stores a host directory by its real path, so a removal by that text finds it.
+///
+/// # Errors
+///
+/// Returns `Error::Engine` when the answer does not parse, or lists a mount without a host or a
+/// guest path.
+fn engine_mounts(status_json: &str) -> Result<Vec<String>> {
+    let status = read_status(status_json)?;
+    let invalid = || Error::Engine {
+        message: format!("machine status has invalid shared_folders: {status}"),
+    };
+
+    // smolvm 1.37.3 lists a machine's mounts under `shared_folders`, one
+    // `{"host", "guest", "mode"}` object each. A missing key or a non-array fails here: read
+    // as no mounts, it would remove none and leave every mount in place.
+    status
+        .get("shared_folders")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|mount| {
+            let path = |key| mount.get(key).and_then(serde_json::Value::as_str);
+            match (path("host"), path("guest")) {
+                (Some(host), Some(guest)) => Ok(format!("{host}{MOUNT_SEPARATOR}{guest}")),
+                _ => Err(invalid()),
+            }
+        })
+        .collect()
+}
+
+/// Parses the engine's `machine status --json` answer.
+///
+/// # Errors
+///
+/// Returns `Error::Engine` when the answer is not JSON.
+fn read_status(status_json: &str) -> Result<serde_json::Value> {
+    serde_json::from_str(status_json).map_err(|error| Error::Engine {
+        message: format!("read machine status: {error}"),
     })
 }
 
@@ -739,9 +790,12 @@ mod tests {
             ..machine::Spec::default()
         };
         let held = disks(30, 10);
+        // The engine holds `/host/w` too, which `from` misses, as after an update whose record
+        // was never written: it goes with the rest.
+        let held_mounts = ["/host/a:/mnt/a".to_string(), "/host/w:/mnt/w".to_string()];
 
         assert_eq!(
-            update_args("alpha", &from, &to, held),
+            update_args("alpha", &from, &to, held, &held_mounts),
             [
                 "machine",
                 "update",
@@ -749,6 +803,8 @@ mod tests {
                 "alpha",
                 "--remove-volume",
                 "/host/a:/mnt/a",
+                "--remove-volume",
+                "/host/w:/mnt/w",
                 "--volume",
                 "/host/b:/mnt/b:ro",
                 "--cpus",
@@ -787,7 +843,7 @@ mod tests {
             };
 
             assert_eq!(
-                update_args("alpha", &from, &to, held),
+                update_args("alpha", &from, &to, held, &[]),
                 ["machine", "update", "--name", "alpha"],
                 "{storage:?}"
             );
@@ -818,7 +874,7 @@ mod tests {
             expected.extend(flag);
 
             assert_eq!(
-                update_args("alpha", &with_gpu(from), &with_gpu(to), held),
+                update_args("alpha", &with_gpu(from), &with_gpu(to), held, &[]),
                 expected,
                 "{from:?} to {to:?}"
             );
@@ -840,7 +896,7 @@ mod tests {
         let to = machine::Spec::default();
 
         assert_eq!(
-            update_args("alpha", &from, &to, disks(30, 10)),
+            update_args("alpha", &from, &to, disks(30, 10), &[]),
             [
                 "machine", "update", "--name", "alpha", "--cpus", "4", "--mem", "8192"
             ]
@@ -859,6 +915,24 @@ mod tests {
             engine_disks(r#"{"storage_gb":30,"overlay_gb":null}"#).unwrap(),
             disks(30, 10)
         );
+    }
+
+    #[test]
+    fn the_engines_mounts_read_as_removals() {
+        // The mode is no part of a removal: the engine matches on host and guest.
+        assert_eq!(
+            engine_mounts(
+                r#"{"shared_folders":[
+                    {"host":"/private/tmp/a","guest":"/mnt/a","mode":"rw"},
+                    {"host":"/host/b","guest":"/mnt/b","mode":"ro"}
+                ]}"#
+            )
+            .unwrap(),
+            ["/private/tmp/a:/mnt/a", "/host/b:/mnt/b"]
+        );
+        // An engine that stops listing them fails the update, which would otherwise leave
+        // every mount in place.
+        assert_matches!(engine_mounts("{}"), Err(Error::Engine { .. }));
     }
 
     #[test]
