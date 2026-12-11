@@ -455,8 +455,10 @@ impl Machines {
     ///   (`MachineNotFound`), and its marker is removed with its token.
     /// - `NotFound`: Moon MCHN owns no machine under this name: there is no marker.
     /// - Errors: `InvalidMachineName`; `MachineBusy` when another operation holds the name;
-    ///   `MachineRunning` when, without `force`, the engine reports the machine running,
-    ///   starting or paused; filesystem and engine errors otherwise. An engine error keeps the
+    ///   without `force`, `MachineRunning` when the engine reports the machine running,
+    ///   starting or paused, `MachineBusy` when it reports it stopping, and `MachineUnknown`
+    ///   when it cannot report it: only `Stopped` and `Failed` confirm a machine off;
+    ///   filesystem and engine errors otherwise. An engine error keeps the
     ///   marker, because the machine may still exist, so a later `delete` can find it again.
     ///
     /// Without `force` the engine is asked for the machine's state under the name's claim, so
@@ -495,14 +497,30 @@ impl Machines {
             // A forced delete never asks the engine, so a machine it cannot report can still be
             // deleted, and it tells everyone inside first, as `stop` does. An unforced one asks
             // under the claim, so no `start` slips in between, and has no one to tell once the
-            // machine is not live.
+            // engine confirmed the machine off.
             if force {
                 drop(machine.exec(
                     &broadcast(&name, &format!("mchn delete {name}")),
                     ANNOUNCE_TIMEOUT,
                 ));
-            } else if machine.status()?.is_live() {
-                return Err(Error::MachineRunning { name });
+            } else {
+                let status = machine.status()?;
+                match status.state {
+                    State::Stopped | State::Failed => {}
+                    State::Running | State::Starting | State::Paused => {
+                        return Err(Error::MachineRunning { name });
+                    }
+                    // The engine is stopping the machine, which may still run: refuse, as
+                    // `start` does. The engine never reports `Deleting`, a claim's state.
+                    State::Stopping | State::Deleting => {
+                        return Err(Error::MachineBusy {
+                            name,
+                            state: status.state,
+                        });
+                    }
+                    // No usable answer is no evidence that the machine is off.
+                    State::Unknown => return Err(Error::MachineUnknown { name }),
+                }
             }
 
             destroy(machine, &marker, &egress, &name)?;

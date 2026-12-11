@@ -599,7 +599,7 @@ fn start_refuses_a_machine_the_engine_cannot_report() {
 
     assert_eq!(
         error_message(client.machine_start("ghost", spec())),
-        "the engine cannot report machine ghost; retry, or run `mchn delete ghost` to discard it"
+        "the engine cannot report machine ghost; retry, or run `mchn delete ghost --force` to discard it"
     );
     assert_eq!(read_marker(dir.path(), "ghost"), MARKER);
 }
@@ -1065,14 +1065,27 @@ fn delete_clears_a_record_that_does_not_parse() {
 #[test]
 fn deleting_a_machine_the_engine_lost_clears_the_record() {
     let (dir, client) = daemon();
-    // The fake's engine has lost `ghost`: it reports it unknown, and its `delete` fails with
+    // The fake's engine has lost `lost`: it reports it failed, and its `delete` fails with
     // `MachineNotFound`.
-    write_marker(dir.path(), "ghost");
+    write_marker(dir.path(), "lost");
 
-    let deleted = client.machine_delete("ghost", false).unwrap();
+    let deleted = client.machine_delete("lost", false).unwrap();
 
     assert_eq!(deleted, MachineDelete::Deleted);
-    assert!(!common::marker(dir.path(), "ghost").exists());
+    assert!(!common::marker(dir.path(), "lost").exists());
+}
+
+#[test]
+fn delete_refuses_a_machine_not_known_to_be_off() {
+    let (dir, client) = daemon();
+    // The fake cannot report `ghost`, and reports `halting` stopping: either may still run.
+    for name in ["ghost", "halting"] {
+        write_marker(dir.path(), name);
+
+        assert!(client.machine_delete(name, false).is_err(), "{name}");
+        assert_eq!(read_marker(dir.path(), name), MARKER, "{name}");
+        assert!(!common::calls(name).contains(&"delete"), "{name}");
+    }
 }
 
 #[test]

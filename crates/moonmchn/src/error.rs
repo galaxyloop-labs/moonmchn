@@ -44,7 +44,7 @@ pub enum Error {
     },
     /// The engine cannot report the machine.
     #[error(
-        "the engine cannot report machine {name}; retry, or run `mchn delete {name}` to discard it"
+        "the engine cannot report machine {name}; retry, or run `mchn delete {name} --force` to discard it"
     )]
     MachineUnknown {
         /// The machine's name.

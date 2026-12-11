@@ -696,9 +696,10 @@ The machine commands, `mchn start`, `stop`, `delete`, `status`, `list`, `exec` a
 | `mchn start x` | `Machine x started (pid N)`, or `Machine x already running (pid N)` | 0 |
 | `mchn start x --image <image>` | the same, booting that image; see [Images](#images) | 0 |
 | `mchn stop x` | `Machine x stopped`, or `Machine x not running` | 0 |
-| `mchn delete x`, for a machine the engine reports neither running, starting nor paused | `Machine x deleted` | 0 |
+| `mchn delete x`, for a machine the engine reports stopped or failed | `Machine x deleted` | 0 |
 | `mchn delete x`, for an unknown name | `Machine x not found` | 0 |
 | `mchn delete x`, for a running, starting or paused machine | ``error: machine x is running; run `mchn stop x` first, or pass `--force` `` | 1 |
+| `mchn delete x`, for a machine the engine reports stopping, or cannot report | `error: machine x is stopping`, or the `unknown` error of `mchn start` below | 1 |
 | `mchn delete x --force` | the stop announcement inside the machine, then `Machine x deleted`; the engine is not asked | 0 |
 | `mchn status x` | `running (pid N)`, `starting`, `stopping`, `deleting`, `paused`, `stopped`, `failed` or `unknown` | 0 |
 | `mchn status --extended x` | the block below | 0 |
@@ -714,7 +715,7 @@ The machine commands, `mchn start`, `stop`, `delete`, `status`, `list`, `exec` a
 | `mchn start x --image -` | `error: invalid image "-": an image on stdin is not supported; pass the archive's path` | 1 |
 | `mchn start x --image ./rootfs/`, a directory | `error: invalid image "./rootfs/": a local image must be a docker save archive file` | 1 |
 | `mchn start x --image ghcr.io/org/private:tag`, a private image | `error: failed to resolve image ghcr.io/org/private:tag: 403 Forbidden from https://ghcr.io/token: …`; see [Images](#images) | 1 |
-| `mchn start x`, for a record the engine cannot report | ``error: the engine cannot report machine x; retry, or run `mchn delete x` to discard it`` | 1 |
+| `mchn start x`, for a record the engine cannot report | ``error: the engine cannot report machine x; retry, or run `mchn delete x --force` to discard it`` | 1 |
 | `mchn start x`, for a record that is empty or does not parse | ``error: the record of machine x cannot be read; run `mchn delete x` to remove the machine`` | 1 |
 | `mchn start x --image <other>`, or a request pinning another digest, for a machine created from another image | ``error: machine x was created from <image>; run `mchn delete x` to start it from another image`` | 1 |
 | `mchn start x`, running or paused with other mounts, resources or `[egress]` | ``error: machine x is running with a different configuration; run `mchn stop x`, then start it again`` | 1 |
@@ -836,7 +837,7 @@ command's. `shell` opens a login shell, `sh -l`, with a terminal.
 | `paused` | the engine is saving or holds its execution for a later resume. `mchn start` resumes it when the configuration matches and refuses a different one; `mchn stop` discards it |
 | `stopped` | the engine reports it powered off with its disk kept, as a killed VM or a host reboot leaves it. `mchn start` boots it with its disk, the request's settings and a new egress token; a refused boot leaves it stopped |
 | `failed` | the engine reports it errored or deleted. `mchn start` tries to boot it as it is, with its disk; a refusal prints the engine's error and names `mchn delete` |
-| `unknown` | the engine gave no usable answer: the machine may be missing, or the engine could not be asked. Nothing acts on it: `mchn start` refuses and names `mchn delete`, and `mchn stop` asks the engine to confirm |
+| `unknown` | the engine gave no usable answer: the machine may be missing, or the engine could not be asked. Nothing acts on it: `mchn start` and `mchn delete` refuse and name `mchn delete --force`, and `mchn stop` asks the engine to confirm |
 
 ### Lifecycle
 
@@ -883,8 +884,8 @@ Machine x is stopping now: mchn machine stop x.
 
 with `mchn delete x` as the reason for a forced delete, and
 `the Moon MCHN daemon is stopping` when the daemon itself stops. An unforced
-`mchn delete` announces nothing: the engine has just reported the machine neither
-running, starting nor paused.
+`mchn delete` announces nothing: the engine has just reported the machine stopped
+or failed.
 The daemon then hangs up every session, so each `mchn exec` and `mchn shell`
 ends with exit status 129 before the machine disappears, and the stop follows at
 once. The announcement is best effort: Moon MCHN gives up on it after 5 seconds,

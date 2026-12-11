@@ -209,7 +209,10 @@ impl Machine for FakeMachine {
             "hung" => hang(),
             "flaky" => return Err(engine("flaky")),
             "ghost" => State::Unknown,
-            // `broken` fails `power_on`, and `lost` fails `update`.
+            "halting" => State::Stopping,
+            // `broken` fails `power_on`. `lost` is gone from the engine, as the adapter reports
+            // a machine the engine no longer holds: it fails `update`, and `delete` with
+            // `MachineNotFound`.
             "wreck" | "dead" | "broken" | "lost" => State::Failed,
             "frozen" => State::Paused,
             // Powered off with its disk kept. Each test takes a name of its own, such as
@@ -260,7 +263,7 @@ impl Machine for FakeMachine {
         match self.name.as_str() {
             "hung" => hang(),
             "stubborn" => Err(engine("stubborn")),
-            "ghost" => Err(Error::MachineNotFound { name: self.name }),
+            "ghost" | "lost" => Err(Error::MachineNotFound { name: self.name }),
             _ => Ok(()),
         }
     }
