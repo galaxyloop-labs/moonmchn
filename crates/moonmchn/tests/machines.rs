@@ -820,7 +820,7 @@ fn a_host_mount_is_recorded_by_its_real_path() {
 
     client.machine_start("alpha", linked).unwrap();
 
-    // The engine stores a mount by its real path, and removes one only by that path.
+    // The record holds the real path, as the engine stores it.
     let real = fs::canonicalize(host.path()).unwrap().join("real");
     assert_eq!(
         spec_in(dir.path(), "alpha").mounts,

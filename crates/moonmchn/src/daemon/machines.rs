@@ -1331,10 +1331,16 @@ fn validate_mounts(spec: &machine::Spec) -> Result<()> {
 /// Replaces each mount source of `spec` with its real path, from `fs::canonicalize`: every
 /// symbolic link followed, and every `.` and `..` resolved.
 ///
-/// The engine stores a mount by its real path, and `Machine::update` removes a mount by the
-/// text the record holds. A mount recorded through a symbolic link would never leave the
-/// machine once its directory is gone: the engine removes nothing for that text. So `start`
-/// resolves the request before it compares it with a record or writes one.
+/// The engine stores a mount by its real path, so the record holds that path too, and `start`
+/// resolves the request before it compares it with a record or writes one:
+///
+/// - A running machine mounts the directory a symbolic link named at its boot. Once the link
+///   points elsewhere, the real paths differ, and `start` refuses with `MachineConfigMismatch`
+///   where the text as written would read as the same settings.
+/// - A source that does not exist is refused here, naming it as written, before any record is
+///   written or the engine is asked.
+///
+/// `Machine::update` needs none of it: it removes the mounts the engine lists.
 ///
 /// It reads the filesystem, so `start` calls it on the blocking pool.
 ///
