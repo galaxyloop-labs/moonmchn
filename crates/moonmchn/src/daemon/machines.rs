@@ -9,9 +9,9 @@
 //!   owns a machine under that name. It outlives the daemon, so a restarted daemon finds the
 //!   machines an earlier one booted.
 //! - **The egress token map, in memory.** Loaded from the markers that are `on` when the daemon
-//!   starts, filled by `register` after a marker is written, and emptied by `retire` when a
-//!   machine's marker is removed. Each boot receives its token and the daemon's bound loopback
-//!   port.
+//!   starts, filled by `register` after a marker is written `on`, and emptied by `retire` once
+//!   the engine confirms a machine stopped or gone. Each boot receives its token and the
+//!   daemon's bound loopback port.
 //! - **In-flight claims, in memory.** A map from a name to what an operation is doing to that
 //!   machine right now (`Starting`, `Stopping` or `Deleting`). It dies with the daemon, so a
 //!   crash can never leave a name stuck as busy.
@@ -47,26 +47,28 @@
 //!
 //! - `boot`, rolling back the marker `start` just wrote, when the boot failed and the engine
 //!   left no machine behind (any boot error except `MachineLeftover`).
-//! - `stop`, through `destroy`, once the engine deleted the machine or reported
-//!   `MachineNotFound`.
-//! - `delete`, on the same two outcomes as `stop`. It never reads the marker's content, so it
-//!   clears a record nothing else can read.
-//! - `stop_all`, at the daemon's teardown, on the same two outcomes as `stop`. A machine still
-//!   in flight gets no stop and keeps its marker, and so does a machine whose stop has not
+//! - `stop`, through `power_off`, once the engine reported `MachineNotFound`. A machine the
+//!   engine powered off keeps its marker, rewritten `off`, for the next `start`.
+//! - `delete`, through `destroy`, once the engine deleted the machine or reported
+//!   `MachineNotFound`. It never reads the marker's content, so it clears a record nothing else
+//!   can read.
+//! - `stop_all`, at the daemon's teardown, on the same outcome as `stop`. A machine still in
+//!   flight gets no stop and keeps its marker, and so does a machine whose stop has not
 //!   returned by the deadline.
 //!
-//! Every other error keeps the marker: failing to inspect a machine is no evidence that it is
-//! gone, and the marker is how a later `stop` finds it.
+//! Every other error keeps the marker as it is: failing to inspect a machine is no evidence
+//! that it is gone, and the marker is how a later `stop` finds it.
 //!
 //! # Announcements
 //!
 //! `stop`, `stop_all` and a forced `delete` tell everyone in a machine that it is stopping now,
-//! and why, before the engine stops or deletes it: `broadcast` writes the message to every
-//! terminal in the guest through `Machine::exec`, then hangs up every session, so each one ends
-//! with an exit status before the machine disappears. It is best effort: `Machine::exec` gives
-//! up on it after `ANNOUNCE_TIMEOUT`, its result is dropped, and a machine that cannot hear it
-//! stops all the same. A daemon killed outright announces nothing, so silence means a
-//! malfunction.
+//! and why, before the engine stops or deletes it. The reason names what asked:
+//! `mchn stop <name>`, the daemon stopping, or `mchn delete <name>`. `broadcast` writes the
+//! message to every terminal in the guest through `Machine::exec`, then hangs up every session,
+//! so each one ends with an exit status before the machine disappears. It is best effort:
+//! `Machine::exec` gives up on it after `ANNOUNCE_TIMEOUT`, its result is dropped, and a
+//! machine that cannot hear it stops all the same. A daemon killed outright announces nothing,
+//! so silence means a malfunction.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -394,18 +396,22 @@ impl Machines {
         .await
     }
 
-    /// Stops a machine and removes its marker, or reports it not running.
+    /// Powers a machine off and keeps its disk and its marker, or reports it not running.
     ///
-    /// - `Stopped`: the engine deleted the machine, and its marker is removed.
-    /// - `NotRunning`: Moon MCHN owns no machine under this name. Either there is no marker, or
-    ///   the engine reported the machine already gone (`MachineNotFound`) and the stale marker
-    ///   is removed.
+    /// - `Stopped`: the engine powered the machine off. Its token is retired, and its marker is
+    ///   rewritten `off` with the spec it ran with, for the next `start`.
+    /// - `NotRunning`: no machine of Moon MCHN's runs under this name. There is no marker, the
+    ///   marker says `off` and the engine is not asked, or the engine reported the machine gone
+    ///   (`MachineNotFound`) and the stale marker is removed with its token.
     /// - Errors: `InvalidMachineName`; `MachineBusy` when another operation holds the name;
-    ///   filesystem and engine errors otherwise. An engine error keeps the marker, because the
-    ///   machine may still exist, so a later `stop` can find it again.
+    ///   filesystem and engine errors otherwise. An engine error keeps the marker as it is, `on`
+    ///   with its token, because the machine may still run, so a later `stop` can find it again.
     ///
-    /// `stop` never reads the marker's content, so a corrupt record cannot block it. It never
-    /// asks the engine for the machine's state either: `MachineBusy` comes from the claim alone.
+    /// Everyone in the machine is told first, with `mchn stop <name>` as the reason. A marker
+    /// that is empty or does not parse may belong to a running machine, so its machine is
+    /// stopped the same way, and the marker stays as it is: it holds no spec to write back, and
+    /// `mchn delete` clears it. `stop` never asks the engine for the machine's state:
+    /// `MachineBusy` comes from the claim alone.
     pub(super) async fn stop<E: Engine>(&self, name: String) -> Result<MachineStop> {
         // Validate before claiming, so an invalid name never enters the in-flight map.
         let marker = machine_marker(&self.dir, &name)?;
@@ -428,19 +434,23 @@ impl Machines {
                 return Ok(MachineStop::NotRunning);
             }
 
+            if is_stopped_record(&marker) {
+                // The record says `off`: the engine confirmed this machine stopped, so there is
+                // nothing to stop and no one to tell, and the engine is not asked.
+                return Ok(MachineStop::NotRunning);
+            }
+
             let machine = E::Machine::attach(&name)?;
             // Tell everyone in the machine before it goes. Best effort: the result is dropped,
             // `exec` gives up after `ANNOUNCE_TIMEOUT`, and a failed announcement never blocks
             // or fails the stop.
             // ponytail: silent, so add a daemon log line when a failed announcement bites.
             drop(machine.exec(
-                &broadcast(&name, &format!("mchn machine stop {name}")),
+                &broadcast(&name, &format!("mchn stop {name}")),
                 ANNOUNCE_TIMEOUT,
             ));
 
-            // A stopped machine loses its marker, and so does one the engine confirms gone:
-            // that marker was stale, and the answer is as if there had been none.
-            if destroy(machine, &marker, &egress, &name)? {
+            if power_off(&machine, &marker, &egress, &name)? {
                 Ok(MachineStop::Stopped)
             } else {
                 Ok(MachineStop::NotRunning)
@@ -627,23 +637,28 @@ impl Machines {
         Ok(count)
     }
 
-    /// Stops every machine that has a marker: the daemon's teardown.
+    /// Stops every machine whose marker does not say `off`: the daemon's teardown.
     ///
     /// The daemon calls it after `close` has closed admission, so no new operation can start,
     /// and after waiting a bounded time (`TEARDOWN_TIMEOUT`) for the request handlers. An
     /// operation the daemon gave up waiting for may therefore still hold a name. Such a machine
-    /// gets no stop: a stop on top of a boot could race it. Every other machine is stopped, all
-    /// in parallel, and one deadline, `timeout` from the start of the wait, bounds them all.
+    /// gets no stop: a stop on top of a boot could race it, and its claim is reported even when
+    /// its record says `off`, as a restart's does until it boots. Any other marker that says
+    /// `off` is skipped: its machine runs nothing, so it gets no engine call and no outcome.
+    /// Every other machine is announced and powered off as `stop` does, all in parallel, and one
+    /// deadline, `timeout` from the start of the wait, bounds them all.
     ///
     /// Returns each name with its outcome, in no particular order:
     ///
-    /// - `Ok(())`: the engine deleted the machine, or reported it gone (`MachineNotFound`), and
+    /// - `Ok(())`: the engine powered the machine off, and its marker turned `off`, or stayed as
+    ///   it is when it does not read; or the engine reported it gone (`MachineNotFound`), and
     ///   its marker is removed.
     /// - `Err(MachineBusy)` with the claim's state: an operation still runs on the machine, so
     ///   no stop started, and the marker stays for that operation or for the next daemon.
     /// - `Err(MachineBusy)` with `Stopping`: the deadline passed with the stop still running.
-    ///   The stop goes on in the background, and only its own success can remove the marker.
-    /// - Any other `Err(e)`: the machine may still exist, so its marker stays for a later `stop`.
+    ///   The stop goes on in the background, and only its own success can change the marker.
+    /// - Any other `Err(e)`: the machine may still run, so its marker stays as it is, `on` with
+    ///   its token, for a later `stop`.
     ///
     /// # Errors
     ///
@@ -663,7 +678,8 @@ impl Machines {
         let mut stops = Vec::new();
         for name in self.names()? {
             // An operation the server gave up waiting for still runs on this machine, such as a
-            // boot stuck in the engine. Report the claim's state, and start no stop.
+            // boot stuck in the engine. Report the claim's state, and start no stop. Checked
+            // first: a restart still in `update` holds its claim while its record says `off`.
             if let Some(&state) = inflight.get(&name) {
                 let busy = Error::MachineBusy {
                     name: name.clone(),
@@ -674,14 +690,20 @@ impl Machines {
             }
 
             let marker = self.dir.join(&name);
+            // A stopped machine runs nothing: no engine call, and no outcome to report. Read on
+            // the runtime thread, as `close` reads every record.
+            if is_stopped_record(&marker) {
+                continue;
+            }
+
             // Keep the daemon's lock and its egress state alive, as in `start`. A stop the
             // deadline below gives up on keeps running, and keeps the lock held until it ends.
             let lock = Arc::clone(&self.lock);
             let egress = Arc::clone(&self.egress);
             let handle = task::spawn_blocking({
                 let name = name.clone();
-                // The same outcomes as in `stop`: a stopped or vanished machine loses its
-                // marker, and any other error keeps it.
+                // The same outcomes as in `stop`: a stopped machine keeps its marker, turned
+                // `off`, a vanished one loses it, and any other error keeps it as it is.
                 move || -> Result<()> {
                     // Named so the clone lives until the closure ends, as in `start`.
                     let _lock = lock;
@@ -691,7 +713,9 @@ impl Machines {
                         &broadcast(&name, "the Moon MCHN daemon is stopping"),
                         ANNOUNCE_TIMEOUT,
                     ));
-                    destroy(machine, &marker, &egress, &name)?;
+
+                    power_off(&machine, &marker, &egress, &name)?;
+
                     Ok(())
                 }
             });
@@ -1081,6 +1105,54 @@ fn destroy<M: Machine>(
     Ok(deleted)
 }
 
+/// Powers `machine` off with its disk kept, retires its token, and rewrites its marker `off`,
+/// the spec and the token kept. Returns `true` when the engine powered it off, and `false` when
+/// the engine reported `MachineNotFound`: the one confirmation that a machine is gone, which
+/// makes the marker stale, so it is removed with its token, as in `destroy`.
+///
+/// - A marker that is empty or does not parse stays as it is once the machine is off: it holds
+///   no spec to write back.
+/// - Any other engine error returns before the token or the marker is touched: the machine may
+///   still run, and the marker, still `on`, is how a later `stop` finds it.
+/// - A marker that cannot be read or rewritten returns that error, with the machine off and
+///   its token retired. The marker still says `on`, so a later `stop` asks the engine again,
+///   which answers `Ok` for a machine already stopped, and rewrites it.
+fn power_off<M: Machine>(
+    machine: &M,
+    marker: &Path,
+    egress: &egress::State,
+    name: &str,
+) -> Result<bool> {
+    let powered_off = match machine.stop() {
+        Ok(()) => true,
+        Err(Error::MachineNotFound { .. }) => false,
+        Err(e) => return Err(e),
+    };
+
+    egress.retire(name);
+
+    if powered_off {
+        let record = match read_marker(marker) {
+            Ok(Some(record)) => record,
+            // The machine is off; the marker holds no spec to write back, so it stays.
+            Ok(None) | Err(Error::ConfigDeserialization { .. }) => return Ok(true),
+            Err(e) => return Err(e),
+        };
+
+        rewrite_marker(
+            marker,
+            &Marker {
+                power: Power::Off,
+                ..record
+            },
+        )?;
+    } else {
+        remove_marker(marker)?;
+    }
+
+    Ok(powered_off)
+}
+
 /// A row for a machine with no process to report: one in flight, whose claim says what is
 /// happening to it, or one the engine failed to report.
 fn status_without_pid(name: String, state: State) -> machine::Status {
@@ -1122,8 +1194,8 @@ fn write_marker(path: &Path, marker: &Marker) -> Result<()> {
 /// - Creates the file with mode `0o600` (`MACHINE_RECORD_FILE_MODE`), as `write_marker` does.
 ///   The directory is not flushed, as there.
 ///
-/// `start_existing` calls it under the name's claim, so no other operation writes or removes
-/// the record meanwhile.
+/// `start_existing` and `power_off` call it under the name's claim, so no other operation writes
+/// or removes the record meanwhile.
 fn rewrite_marker(path: &Path, marker: &Marker) -> Result<()> {
     prepare_marker(path, marker)?
         .persist(path)
@@ -1211,8 +1283,9 @@ pub(super) fn is_stopped_record(path: &Path) -> bool {
 /// Removes a machine record file.
 /// A missing file counts as removed (idempotency).
 ///
-/// `start` calls it to roll back the failed boot of a new machine; `stop` and `delete` call it
-/// once the engine has deleted the machine or reported it gone.
+/// `start` calls it to roll back the failed boot of a new machine; `delete` calls it once the
+/// engine has deleted the machine or reported it gone, and `stop` once the engine reported it
+/// gone.
 fn remove_marker(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -1606,7 +1679,7 @@ cpus = 1
 
     #[test]
     fn broadcast_is_sh_with_the_message_as_its_argument() {
-        let command = broadcast("alpha", "mchn machine stop alpha");
+        let command = broadcast("alpha", "mchn stop alpha");
 
         // The message is `sh`'s `$1`, so the script needs no quoting of it.
         assert_eq!(
@@ -1616,7 +1689,7 @@ cpus = 1
                 "-c",
                 r#"printf '%s' "$1" | tee /dev/pts/[0-9]* >/dev/null 2>&1; kill -s HUP -1"#,
                 "sh",
-                "\r\nBroadcast message from moonmchn:\r\n\r\nMachine alpha is stopping now: mchn machine stop alpha.\r\n\r\n",
+                "\r\nBroadcast message from moonmchn:\r\n\r\nMachine alpha is stopping now: mchn stop alpha.\r\n\r\n",
             ]
         );
     }

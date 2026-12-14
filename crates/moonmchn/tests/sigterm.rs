@@ -33,13 +33,16 @@ fn shuts_down_on_sigterm() {
     let (handle_result, output) = t.join().unwrap();
 
     assert!(handle_result.is_ok());
-    // `SIGTERM` tears the machines down, as a forced shutdown does.
+    // `SIGTERM` powers the machines off, as a forced shutdown does, and keeps their records.
     let output = String::from_utf8(output).unwrap();
     assert!(
         output.ends_with("\nstopped machine alpha\nstopped\n"),
         "{output}"
     );
-    assert!(!common::marker(dir.path(), "alpha").exists());
+    let marker = common::marker(dir.path(), "alpha");
+    assert!(marker.exists(), "machine alpha has no record");
+    let record: toml::Table = std::fs::read_to_string(marker).unwrap().parse().unwrap();
+    assert_eq!(record["power"].as_str(), Some("off"));
     // The machine was told why it stopped.
     common::assert_announced("alpha", "the Moon MCHN daemon is stopping");
 

@@ -682,7 +682,7 @@ fn a_failed_rollback_keeps_the_record() {
 
     // `stop` reaches the machine through the marker the failed rollback kept.
     assert_eq!(client.machine_stop("wreck").unwrap(), MachineStop::Stopped);
-    assert!(!common::marker(dir.path(), "wreck").exists());
+    assert_eq!(power_in(dir.path(), "wreck"), "off");
 }
 
 #[test]
@@ -867,23 +867,25 @@ fn a_departed_client_does_not_corrupt_the_record() {
 }
 
 #[test]
-fn stops_a_running_machine() {
+fn stop_keeps_the_machine_and_its_record() {
     let (dir, client) = daemon();
-    client.machine_start("alpha", spec()).unwrap();
+    client.machine_start("kept", spec()).unwrap();
 
-    let stopped = client.machine_stop("alpha").unwrap();
+    let stopped = client.machine_stop("kept").unwrap();
 
     assert_eq!(stopped, MachineStop::Stopped);
-    assert!(!common::marker(dir.path(), "alpha").exists());
+    assert_eq!(power_in(dir.path(), "kept"), "off");
+    assert_eq!(spec_in(dir.path(), "kept"), pinned());
+    // A `stop` that deleted the machine would compile too, and keep a record of nothing.
+    assert_eq!(common::calls("kept"), ["start", "stop"]);
+    // A record that says `off` answers at once: the engine is not asked again.
     assert_eq!(
-        error_message(client.machine_status("alpha")),
-        "machine alpha not found"
-    );
-    // A second stop finds no marker: there is nothing left to stop.
-    assert_eq!(
-        client.machine_stop("alpha").unwrap(),
+        client.machine_stop("kept").unwrap(),
         MachineStop::NotRunning
     );
+    assert_eq!(common::calls("kept"), ["start", "stop"]);
+    // Nor is anyone told: the first stop's announcement is the only one.
+    common::assert_announced("kept", "mchn stop kept");
 }
 
 #[test]
@@ -900,13 +902,15 @@ fn stop_rejects_invalid_names() {
 fn a_failed_stop_keeps_the_record() {
     let (dir, client) = daemon();
     client.machine_start("stubborn", spec()).unwrap();
+    let record = read_marker(dir.path(), "stubborn");
 
     assert_eq!(
         error_message(client.machine_stop("stubborn")),
         "the engine failed: stubborn"
     );
-    // The machine may still exist, so its marker stays and `status` still reaches it.
-    assert_eq!(spec_in(dir.path(), "stubborn"), pinned());
+    // The machine may still run, so its record stays as it was, `on` with its token, and
+    // `status` still reaches it.
+    assert_eq!(read_marker(dir.path(), "stubborn"), record);
     assert_eq!(
         client.machine_status("stubborn").unwrap().status,
         running("stubborn")
@@ -916,7 +920,7 @@ fn a_failed_stop_keeps_the_record() {
 #[test]
 fn stopping_a_machine_the_engine_lost_cleans_up() {
     let (dir, client) = daemon();
-    // The fake's engine has lost `ghost`: its `delete` fails with `MachineNotFound`.
+    // The fake's engine has lost `ghost`: its `stop` fails with `MachineNotFound`.
     write_marker(dir.path(), "ghost");
 
     let stopped = client.machine_stop("ghost").unwrap();
@@ -926,26 +930,14 @@ fn stopping_a_machine_the_engine_lost_cleans_up() {
 }
 
 #[test]
-fn stop_announces_before_destroying() {
+fn stop_announces_before_powering_off() {
     let (_dir, client) = daemon();
     client.machine_start("announced", spec()).unwrap();
 
     let stopped = client.machine_stop("announced").unwrap();
 
     assert_eq!(stopped, MachineStop::Stopped);
-    common::assert_announced("announced", "mchn machine stop announced");
-}
-
-#[test]
-fn stop_asks_the_engine_to_delete() {
-    let (_dir, client) = daemon();
-    client.machine_start("gone", spec()).unwrap();
-
-    client.machine_stop("gone").unwrap();
-
-    // A `destroy` that called the trait's `stop` would compile too, and keep the engine's
-    // machine while its record goes.
-    assert_eq!(common::calls("gone"), ["start", "delete"]);
+    common::assert_announced("announced", "mchn stop announced");
 }
 
 #[test]
@@ -957,7 +949,7 @@ fn a_failed_announcement_does_not_block_the_stop() {
     let stopped = client.machine_stop("mute").unwrap();
 
     assert_eq!(stopped, MachineStop::Stopped);
-    assert!(!common::marker(dir.path(), "mute").exists());
+    assert_eq!(power_in(dir.path(), "mute"), "off");
 }
 
 #[test]
@@ -979,7 +971,7 @@ fn stop_during_a_boot_is_refused() {
 }
 
 #[test]
-fn a_corrupt_record_fails_status_but_not_stop() {
+fn a_corrupt_record_survives_stop() {
     let (dir, client) = daemon();
     client.machine_start("alpha", spec()).unwrap();
     fs::write(common::marker(dir.path(), "alpha"), "cpus = [").unwrap();
@@ -988,9 +980,10 @@ fn a_corrupt_record_fails_status_but_not_stop() {
     assert!(message.starts_with("failed to parse "), "{message}");
     assert!(message.contains("machines/alpha"), "{message}");
 
-    // `stop` never reads the record, so a corrupt one cannot block it.
+    // The machine may be running, so `stop` powers it off; with no spec to write back, the
+    // record stays as it is, for `mchn delete` to clear.
     assert_eq!(client.machine_stop("alpha").unwrap(), MachineStop::Stopped);
-    assert!(!common::marker(dir.path(), "alpha").exists());
+    assert_eq!(read_marker(dir.path(), "alpha"), "cpus = [");
 }
 
 #[test]
@@ -1329,7 +1322,7 @@ fn records_survive_a_restart() {
 
     assert_eq!(list, vec![running("alpha")]);
     assert_eq!(client.machine_stop("alpha").unwrap(), MachineStop::Stopped);
-    assert!(!common::marker(dir.path(), "alpha").exists());
+    assert_eq!(power_in(dir.path(), "alpha"), "off");
 }
 
 #[test]
@@ -1383,8 +1376,26 @@ fn forced_shutdown_tears_machines_down() {
     assert!(out.contains("\nstopped machine alpha\n"), "{out}");
     assert!(out.contains("\nstopped machine beta\n"), "{out}");
     assert!(out.ends_with("\nstopped\n"), "{out}");
-    assert!(!common::marker(dir.path(), "alpha").exists());
-    assert!(!common::marker(dir.path(), "beta").exists());
+    assert_eq!(power_in(dir.path(), "alpha"), "off");
+    assert_eq!(power_in(dir.path(), "beta"), "off");
+}
+
+#[test]
+fn forced_shutdown_skips_a_stopped_machine() {
+    let (dir, client, daemon) = daemon_with_thread();
+    // Names no other test uses: every test in this binary records into the fake's one log.
+    fs::write(common::marker(dir.path(), "idle"), STOPPED_MARKER).unwrap();
+    client.machine_start("awake", spec()).unwrap();
+
+    client.shutdown(true).unwrap();
+
+    let (result, out) = daemon.join().unwrap();
+    result.unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("\nstopped machine awake\n"), "{out}");
+    // A stopped machine runs nothing: the teardown neither asks the engine nor reports it.
+    assert!(!out.contains("machine idle"), "{out}");
+    assert_eq!(common::calls("idle"), [] as [&str; 0]);
 }
 
 #[test]
@@ -1419,7 +1430,7 @@ fn forced_shutdown_announces_the_daemon_stop() {
     result.unwrap();
     for name in ["delta", "epsilon"] {
         common::assert_announced(name, "the Moon MCHN daemon is stopping");
-        assert!(!common::marker(dir.path(), name).exists());
+        assert_eq!(power_in(dir.path(), name), "off");
     }
 }
 
@@ -1441,7 +1452,7 @@ fn forced_shutdown_waits_for_a_boot_in_flight() {
     result.unwrap();
     let out = String::from_utf8(out).unwrap();
     assert!(out.contains("\nstopped machine slow\n"), "{out}");
-    assert!(!common::marker(dir.path(), "slow").exists());
+    assert_eq!(power_in(dir.path(), "slow"), "off");
 }
 
 #[test]
@@ -1534,7 +1545,7 @@ fn a_hung_engine_call_does_not_block_shutdown() {
         "{out}"
     );
     assert!(out.ends_with("\nstopped\n"), "{out}");
-    assert!(!common::marker(dir.path(), "alpha").exists());
+    assert_eq!(power_in(dir.path(), "alpha"), "off");
     // The stop is still running, so the marker stays for the next daemon.
     assert_eq!(read_marker(dir.path(), "hung"), MARKER);
     assert!(matches!(client.status(), Err(Error::DaemonNotRunning)));
@@ -1566,6 +1577,35 @@ fn a_hung_boot_keeps_its_record_at_shutdown() {
     assert!(out.ends_with("\nstopped\n"), "{out}");
     // The boot may still finish, so the marker stays for the next daemon.
     assert_eq!(spec_in(dir.path(), "hung"), pinned());
+}
+
+#[test]
+fn a_restart_stuck_at_shutdown_is_reported() {
+    let (dir, _client, daemon) = daemon_with_teardown(Duration::from_millis(200));
+    // The fake's `update` never returns for `dormant-stalled`, so its restart holds the name
+    // while the record still says `off`. The thread is never joined, as above.
+    fs::write(
+        common::marker(dir.path(), "dormant-stalled"),
+        STOPPED_MARKER,
+    )
+    .unwrap();
+    let other = Client::new(dir.path().to_path_buf());
+    thread::spawn(move || other.machine_start("dormant-stalled", spec()));
+    // 50 ms in, the restart is claimed before the shutdown closes admission.
+    thread::sleep(Duration::from_millis(50));
+
+    force_shutdown(dir.path());
+
+    let (result, out) = daemon.join().unwrap();
+    result.unwrap();
+    let out = String::from_utf8(out).unwrap();
+    // The restart may still boot the machine, so the teardown names it.
+    assert!(
+        out.contains(
+            "\nfailed to stop machine dormant-stalled: machine dormant-stalled is starting\n"
+        ),
+        "{out}"
+    );
 }
 
 #[test]
@@ -1643,7 +1683,7 @@ fn a_teardown_bound_too_large_to_add_still_stops_the_machines() {
     let out = String::from_utf8(out).unwrap();
     assert!(out.contains("\nstopped machine alpha\n"), "{out}");
     assert!(out.ends_with("\nstopped\n"), "{out}");
-    assert!(!common::marker(dir.path(), "alpha").exists());
+    assert_eq!(power_in(dir.path(), "alpha"), "off");
 }
 
 /// Sends a forced shutdown request by hand, and returns once the daemon has acknowledged it.
@@ -1728,9 +1768,11 @@ fn marker_text(spec: &Spec) -> String {
     toml::to_string_pretty(&marker).unwrap()
 }
 
-/// Reads the marker of `name`.
+/// Reads the marker of `name`, which must exist.
 fn read_marker(dir: &Path, name: &str) -> String {
-    fs::read_to_string(common::marker(dir, name)).unwrap()
+    let marker = common::marker(dir, name);
+    assert!(marker.exists(), "machine {name} has no record");
+    fs::read_to_string(marker).unwrap()
 }
 
 /// The `power` of the marker of `name`, as written: `on` or `off`.

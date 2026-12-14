@@ -89,9 +89,9 @@ pub enum MachineStart {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MachineStop {
-    /// The machine was stopped successfully.
+    /// The engine powered the machine off; its disk stays for the next start.
     Stopped,
-    /// The machine was not running.
+    /// The machine was not running: it was stopped already, or there is no such machine.
     NotRunning,
 }
 

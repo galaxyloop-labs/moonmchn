@@ -16,11 +16,11 @@ use crate::daemon::instance;
 use crate::machine;
 use crate::{Error, Result};
 
-/// How long to wait for the reply to a request that does not boot or destroy a machine, and
+/// How long to wait for the reply to a request that does not boot, stop or delete a machine, and
 /// for a stopping daemon to release its lock.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long to wait for a machine operation: a request that boots or destroys a machine.
+/// How long to wait for a machine operation: a request that boots, stops or deletes a machine.
 const OPERATION_TIMEOUT: Duration = Duration::from_mins(5);
 
 /// How long to wait between attempts to acquire the lock after a shutdown request.

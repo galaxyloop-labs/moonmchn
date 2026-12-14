@@ -1,7 +1,7 @@
 //! Machines and the engines that run them.
 //!
-//! A machine is a virtual machine that an engine creates, reports on, runs commands in and
-//! destroys.
+//! A machine is a virtual machine that an engine creates, reports on, runs commands in, powers
+//! off with its disk kept, and deletes.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -339,7 +339,7 @@ pub enum State {
     /// name reports it: no engine does.
     Deleting,
     /// The engine is saving, or holds, the machine's execution for a later resume. `start`
-    /// resumes it when the spec matches and refuses a different one; `stop` discards it.
+    /// resumes it when the spec matches and refuses a different one.
     Paused,
     /// The machine is powered off with its disk kept: `mchn start` boots it again.
     Stopped,

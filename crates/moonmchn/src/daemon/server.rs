@@ -261,7 +261,7 @@ fn dropped_lines(missed: u64) -> String {
 }
 
 /// Tears the daemon down: closes admission, waits for the accepted requests, stops every
-/// machine, and writes the final `stopped` line to `out`.
+/// machine that is not stopped already, and writes the final `stopped` line to `out`.
 ///
 /// A shutdown request has closed admission already; `SIGTERM` closes it here. The requests
 /// are waited for first, so `stop_all` sees every machine, boots in flight included. Each wait
@@ -301,7 +301,8 @@ async fn drain(handlers: &mut JoinSet<io::Result<()>>, timeout: Duration, out: &
     }
 }
 
-/// Stops every machine within `timeout`, writing one line per machine to `out`.
+/// Stops every machine that is not stopped already within `timeout`, writing one line per
+/// machine it stops to `out`.
 async fn stop_machines<E: Engine>(machines: &Machines, timeout: Duration, out: &mut impl Write) {
     match machines.stop_all::<E>(timeout).await {
         Ok(outcomes) => {

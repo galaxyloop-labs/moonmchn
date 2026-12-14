@@ -168,7 +168,7 @@ impl State {
         }
     }
 
-    /// Stops answering for the token of a removed machine.
+    /// Stops answering for the token of a machine the engine confirmed stopped or gone.
     pub(super) fn retire(&self, name: &str) {
         self.entries().remove(name);
     }

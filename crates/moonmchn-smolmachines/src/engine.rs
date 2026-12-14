@@ -303,7 +303,7 @@ fn state(machine_state: MachineState) -> State {
         MachineState::Stopped => State::Stopped,
         MachineState::Error | MachineState::Deleted => State::Failed,
         // The engine is saving the machine's execution (`Pausing`) or holds it (`Paused`) for a
-        // later resume: `start` resumes it, and `stop` discards it.
+        // later resume: `start` resumes it.
         MachineState::Pausing | MachineState::Paused => State::Paused,
         MachineState::Starting | MachineState::Started => State::Starting,
         MachineState::Running => State::Running,

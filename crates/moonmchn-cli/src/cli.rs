@@ -47,7 +47,7 @@ pub(crate) enum MachineCommand {
         #[arg(long)]
         image: Option<String>,
     },
-    /// Stop a machine and discard its disks
+    /// Stop a machine; its disk stays for the next start
     Stop {
         /// The machine's name
         name: String,

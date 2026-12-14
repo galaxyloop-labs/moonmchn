@@ -176,6 +176,8 @@ impl Machine for FakeMachine {
         CALLS.lock().unwrap().push((self.name.clone(), "update"));
 
         match self.name.as_str() {
+            // `dormant-stalled`'s restart never gets past `update`, its record still `off`.
+            "dormant-stalled" => hang(),
             // `picky`'s settings are ones the engine refuses, and the engine no longer holds
             // `lost`: its status read in `update` fails first.
             "picky" | "lost" => Err(engine(&self.name)),
@@ -252,7 +254,12 @@ impl Machine for FakeMachine {
         CALLS.lock().unwrap().push((self.name.clone(), "stop"));
 
         match self.name.as_str() {
-            "jammed" => Err(engine("jammed")),
+            "hung" => hang(),
+            "jammed" | "stubborn" => Err(engine(&self.name)),
+            // The engine has lost `ghost`, as in `delete`.
+            "ghost" => Err(Error::MachineNotFound {
+                name: self.name.clone(),
+            }),
             _ => Ok(()),
         }
     }
