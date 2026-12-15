@@ -126,6 +126,7 @@ mod tests {
             image: ImageSpec {
                 name: Image::parse("ghcr.io/org/name:latest").unwrap(),
                 digest: Some(Digest::parse(&format!("sha256:{}", "a".repeat(64))).unwrap()),
+                chosen: false,
             },
             mounts: vec![
                 Mount {
@@ -192,6 +193,7 @@ mod tests {
             image: ImageSpec {
                 name: Image::parse("/abs/guest.tar").unwrap(),
                 digest: Some(Digest::parse(&format!("sha256:{}", "a".repeat(64))).unwrap()),
+                chosen: false,
             },
             ..Spec::default()
         };

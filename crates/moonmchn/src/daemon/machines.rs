@@ -952,6 +952,7 @@ fn start_existing<E: Engine>(
         return Err(Error::MachineImageMismatch {
             name: name.to_string(),
             image: record.spec.image.name.to_string(),
+            requested: spec.image.pinned(),
         });
     }
 
@@ -1495,6 +1496,7 @@ cpus = 1
                 image: machine::ImageSpec {
                     name: Image::parse("ghcr.io/org/name:latest").unwrap(),
                     digest: Some(Digest::parse(&format!("sha256:{}", "a".repeat(64))).unwrap()),
+                    chosen: false,
                 },
                 ..machine::Spec::default()
             },

@@ -16,6 +16,7 @@
 
 use assert_cmd::Command;
 use assert_cmd::cargo::CommandCargoExt;
+use predicates::prelude::PredicateBooleanExt;
 
 use std::fs::File;
 use std::fs::Permissions;
@@ -320,6 +321,61 @@ fn machine_start_rejects_a_missing_archive() {
         .failure()
         .code(1)
         .stderr(predicates::str::contains("failed to access ./missing.tar"));
+}
+
+#[test]
+fn a_bare_start_names_no_image() {
+    let runtime = Runtime::new();
+    runtime.mchn().arg("setup").assert().success();
+    // A stand-in for the engine, reached through the SDK's `SMOLVM` override, that fails every
+    // call: a start that gets past the image check fails there instead.
+    let engine = runtime.dir.path().join("smolvm");
+    std::fs::write(&engine, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&engine, Permissions::from_mode(0o755)).unwrap();
+    runtime
+        .mchn()
+        .args(["daemon", "start"])
+        .env("SMOLVM", &engine)
+        .assert()
+        .success();
+    // A stopped machine `x`, created from `ghcr.io/org/custom:1`.
+    let machines = runtime.dir.path().join("machines");
+    std::fs::create_dir_all(&machines).unwrap();
+    std::fs::write(
+        machines.join("x"),
+        format!(
+            r#"power = "off"
+
+[egress]
+token = "{}"
+
+[spec.image]
+name = "ghcr.io/org/custom:1"
+digest = "sha256:{}"
+"#,
+            "0123456789abcdef".repeat(4),
+            "a".repeat(64)
+        ),
+    )
+    .unwrap();
+
+    // `--image` names the image to boot, so another one is refused.
+    runtime
+        .mchn()
+        .args(["start", "x", "--image", "ghcr.io/org/other:1"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            r#"was created from image "ghcr.io/org/custom:1""#,
+        ));
+
+    // Without it, the machine keeps its own image, and the start reaches the engine.
+    runtime
+        .mchn()
+        .args(["start", "x"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("was created from").not());
 }
 
 #[test]

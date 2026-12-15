@@ -54,11 +54,13 @@ pub(crate) fn run(subcommand: MachineCommand, out: &mut impl Write) -> anyhow::R
     .context("failed to write machine output")
 }
 
-/// Boots `name` from `image`, or the default image, with the configuration file's settings,
-/// and describes the outcome.
+/// Boots `name` with the configuration file's settings, and describes the outcome.
+///
+/// The spec names `image`, chosen, or the default image, not chosen. A machine that exists keeps
+/// its own image unless the user chose one; a new machine boots the spec's image either way.
 fn start(name: &str, image: Option<&str>) -> anyhow::Result<String> {
     let config = moonmchn::Config::load()?;
-    let image = image.map(Image::resolve).transpose()?.unwrap_or_default();
+    let image = image.map(Image::resolve).transpose()?;
     let spec = machine_spec(config, image);
 
     Ok(match client()?.machine_start(name, spec)? {
@@ -72,8 +74,9 @@ fn start(name: &str, image: Option<&str>) -> anyhow::Result<String> {
 }
 
 /// The spec `start` sends: the configuration file's mounts, resources and `[egress]` lists as
-/// written, and `image` with no digest, since the daemon pins the image when the machine boots.
-fn machine_spec(config: moonmchn::Config, image: Image) -> machine::Spec {
+/// written, and `image`, chosen, or the default image, not chosen. No digest either way, since
+/// the daemon pins the image when the machine boots.
+fn machine_spec(config: moonmchn::Config, image: Option<Image>) -> machine::Spec {
     // The machine spec holds the configuration file's fields, plus the image.
     // Destructuring fails to compile once the file gains a field, and the literal below once
     // the machine spec does.
@@ -83,11 +86,14 @@ fn machine_spec(config: moonmchn::Config, image: Image) -> machine::Spec {
         egress,
     } = config;
 
+    let chosen = image.is_some();
+
     machine::Spec {
         // No digest: the daemon pins the image when the machine boots.
         image: machine::ImageSpec {
-            name: image,
+            name: image.unwrap_or_default(),
             digest: None,
+            chosen,
         },
         mounts,
         resources,
@@ -166,7 +172,7 @@ mod tests {
         };
         let image = Image::parse("ghcr.io/org/name:latest").unwrap();
 
-        let spec = machine_spec(config.clone(), image.clone());
+        let spec = machine_spec(config.clone(), Some(image.clone()));
 
         // No digest: the daemon pins the image when the machine boots.
         assert_eq!(
@@ -174,6 +180,7 @@ mod tests {
             machine::ImageSpec {
                 name: image,
                 digest: None,
+                chosen: true,
             }
         );
         assert_eq!(spec.mounts, config.mounts);

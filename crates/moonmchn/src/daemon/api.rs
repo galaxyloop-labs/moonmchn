@@ -192,6 +192,31 @@ mod tests {
             machine_start
         );
 
+        // An image not chosen leaves `chosen` out, and a line without it reads as not chosen.
+        assert!(
+            line.contains(r#""image":{"name":"ghcr.io/galaxyloop-labs/moonmchn:default"}"#),
+            "{line}"
+        );
+        let chosen = Request::MachineStart {
+            name: "x".to_string(),
+            spec: machine::Spec {
+                image: machine::ImageSpec {
+                    chosen: true,
+                    ..machine::ImageSpec::default()
+                },
+                ..machine::Spec::default()
+            },
+        };
+        let line = serde_json::to_string(&chosen).unwrap();
+
+        assert!(
+            line.contains(
+                r#""image":{"name":"ghcr.io/galaxyloop-labs/moonmchn:default","chosen":true}"#
+            ),
+            "{line}"
+        );
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), chosen);
+
         let machine_start_with_egress = Request::MachineStart {
             name: "x".to_string(),
             spec: machine::Spec {
@@ -336,6 +361,7 @@ mod tests {
                 image: machine::ImageSpec {
                     name: Image::parse("ghcr.io/org/name:latest").unwrap(),
                     digest: Some(Digest::parse(&format!("sha256:{}", "a".repeat(64))).unwrap()),
+                    chosen: false,
                 },
                 ..machine::Spec::default()
             }),

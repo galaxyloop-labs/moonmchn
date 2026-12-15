@@ -489,7 +489,7 @@ closes.
 | `{"status":{}}` | `{"done":{"pid":1234,"version":"0.1.0"}}` |
 | `{"shutdown":{"force":false}}` | `{"done":null}`, then the daemon exits; or the refusal below |
 | `{"shutdown":{"force":true}}` | `{"done":null}`, then the daemon stops every machine and exits |
-| `{"machine_start":{"name":"x","spec":{…,"egress":{"allow":["*"],"deny":[]}}}}` | `{"done":{"started":{"name":"x","state":"running","pid":4242}}}`, or `already_running` in place of `started` |
+| `{"machine_start":{"name":"x","spec":{"image":{"name":"…","chosen":true},…,"egress":{"allow":["*"],"deny":[]}}}}` | `{"done":{"started":{"name":"x","state":"running","pid":4242}}}`, or `already_running` in place of `started` |
 | `{"machine_stop":{"name":"x"}}` | `{"done":"stopped"}` or `{"done":"not_running"}` |
 | `{"machine_delete":{"name":"x","force":false}}` | `{"done":"deleted"}` or `{"done":"not_found"}` |
 | `{"machine_status":{"name":"x"}}` | `{"done":{"status":{"name":"x","state":"running","pid":4242},"marker":{"image":{"name":"…","digest":"sha256:…"},…}}}`: `marker` holds the spec from the machine's marker, never its token |
@@ -502,7 +502,9 @@ request that fails gets `{"error":{"message":"…"}}` with the message the CLI p
 after `error: `, such as
 `` {"error":{"message":"1 running machine(s); pass `--force` to stop them"}} ``.
 `machine_start` carries the machine's spec, built from `config.toml`, so a request
-may hold up to 64 KiB.
+may hold up to 64 KiB. Its image's `chosen` is `true` when `--image` named the image,
+and left out otherwise, which means `false`: an image not chosen boots a new machine
+only, and a machine that exists boots its own (see [Images](#images)).
 
 `nc -U` works as a client:
 
@@ -698,8 +700,8 @@ The machine commands, `mchn start`, `stop`, `delete`, `status`, `list`, `exec` a
 
 | Command | Prints | Exit code |
 |---|---|---|
-| `mchn start x` | `Machine x started (pid N)`, or `Machine x already running (pid N)` | 0 |
-| `mchn start x --image <image>` | the same, booting that image; see [Images](#images) | 0 |
+| `mchn start x` | `Machine x started (pid N)`, or `Machine x already running (pid N)`; a machine that exists boots its own image | 0 |
+| `mchn start x --image <image>` | the same, booting that image, which a machine that exists must have been created from; see [Images](#images) | 0 |
 | `mchn stop x`, for a running machine | `Machine x stopped`; its disk stays for the next start | 0 |
 | `mchn stop x`, for a stopped machine or an unknown name | `Machine x not running`; the engine is not asked | 0 |
 | `mchn stop x`, for a paused machine, under smolmachines | `error: the engine failed: …`, the engine's refusal; see [Lifecycle](#lifecycle) | 1 |
@@ -725,7 +727,8 @@ The machine commands, `mchn start`, `stop`, `delete`, `status`, `list`, `exec` a
 | `mchn start x --image ghcr.io/org/private:tag`, a private image | `error: failed to resolve image ghcr.io/org/private:tag: 403 Forbidden from https://ghcr.io/token: …`; see [Images](#images) | 1 |
 | `mchn start x`, for a record the engine cannot report | ``error: the engine cannot report machine x; retry, or run `mchn delete x --force` to discard it`` | 1 |
 | `mchn start x`, for a record that is empty or does not parse | ``error: the record of machine x cannot be read; run `mchn delete x` to remove the machine`` | 1 |
-| `mchn start x --image <other>`, or a request pinning another digest, for a machine created from another image | ``error: machine x was created from <image>; run `mchn delete x` to start it from another image`` | 1 |
+| `mchn start x --image <path>`, for an archive removed or moved since the machine was created | `error: failed to access <path>`; the daemon is not asked, and `mchn start x` boots the machine | 1 |
+| `mchn start x --image <other>`, or a request pinning another digest, for a machine created from another image | ``error: machine "x" was created from image "<image>"; run `mchn delete x && mchn start x --image <other>` to delete it and start it from the other image`` | 1 |
 | `mchn start x`, running or paused with other mounts, resources or `[egress]` | ``error: machine x is running with a different configuration; run `mchn stop x`, then start it again`` | 1 |
 | `mchn start x`, for a machine the engine reports `failed`, when booting it fails | ``error: machine x failed to start: <the engine's error>; run `mchn delete x` to remove it`` | 1 |
 | `mchn start`, `stop`, `delete`, `exec` or `shell` on `x` while another client starts, stops or deletes `x` | `error: machine x is starting`, `stopping` or `deleting` | 1 |
@@ -770,9 +773,10 @@ one configuration; the name and `--image` are the only per-machine inputs.
 
 ### Images
 
-`mchn start x` boots `Image::default()`,
+A new machine boots `Image::default()`,
 `ghcr.io/galaxyloop-labs/moonmchn:default`, unless `--image` names another
-in one of two forms:
+in one of two forms; a machine that exists boots its own image unless `--image` is
+given:
 
 - A registry reference that starts with its registry host, such as
   `ghcr.io/org/name:tag`; the tag defaults to `latest`, and
@@ -794,13 +798,18 @@ is pulled by that digest, with no request to resolve it, and an archive whose im
 id differs, or a reference that names another digest, is refused before anything is
 written: `image <image> holds sha256:…, but the spec pins sha256:…`.
 
-A machine's image is fixed, and a machine that exists is never resolved again:
-`mchn start` on it checks the request's image against its record, the name and,
+A machine's image is fixed, and a machine that exists is never resolved again.
+`mchn start x` without `--image` boots the image its record names, unchecked: the
+CLI sends the default image, marked not chosen, and the daemon compares nothing.
+`mchn start x --image <image>` checks the image against the record, the name and,
 when the request names one, the digest, before it asks the engine. Another image
 is refused, whatever the machine's state, and `mchn delete` is the way to start
 the name from another one. So a start of a machine that exists needs no network
-and reads no archive: a moved tag, or an archive rebuilt or removed, boots the
-recorded content. A machine never follows its tag: `mchn delete`, then
+and reads no archive: a moved tag, or an archive rebuilt, boots the recorded
+content. An archive removed or moved since then works only for a bare
+`mchn start x`: with `--image` and the old path, the CLI fails before the daemon is
+asked, `failed to access <path>`, since it makes the path absolute against the
+filesystem. A machine never follows its tag: `mchn delete`, then
 `mchn start`, boots the tag's new content in a new machine.
 
 The daemon asks registries anonymously, over `https`, redirects and token endpoints
@@ -911,7 +920,9 @@ the daemon's memory, however much the guest writes.
 
 The daemon keeps one record per machine, `machines/<name>` in the state directory,
 holding the machine's spec as TOML: what `mchn start` asked for, the image as
-given included, with the digest it resolved to beside it (see [Images](#images)).
+given included, with the digest it resolved to beside it (see [Images](#images)),
+and `chosen = true` when `--image` named it as the machine was created; a later
+start keeps that choice, whatever it sends.
 `mchn status --extended` prints that spec, as in the block above. A record:
 
 - is written before a new machine's first boot, and rewritten at each later start

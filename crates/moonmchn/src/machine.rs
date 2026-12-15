@@ -222,9 +222,9 @@ impl fmt::Debug for Flow {
 /// A request may leave the image's digest out. The spec a machine's marker stores has its image
 /// pinned: a fresh boot fills the digest in.
 ///
-/// `Spec::default()` boots [`Image::default`], with no digest, and leaves every other field at
-/// its own default. A request or a record still names the image: serde fills in only the fields
-/// marked `#[serde(default)]`.
+/// `Spec::default()` boots [`Image::default`], with no digest and not chosen, and leaves every
+/// other field at its own default. A request or a record still names the image: serde fills in
+/// only the fields marked `#[serde(default)]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
@@ -256,14 +256,17 @@ impl Spec {
     /// Returns whether a machine booted with this spec was created from the image `request`
     /// names: the names are equal, and so are the digests when `request` names one. A request
     /// that leaves the digest out asks for whatever content the machine was pinned to, so a
-    /// moved tag, or an archive rebuilt at the same path, still names the machine's image.
+    /// moved tag, or an archive rebuilt at the same path, still names the machine's image. A
+    /// request whose image the user did not choose, as `mchn start` sends without `--image`,
+    /// names the image of every machine: the machine keeps its own.
     ///
     /// A machine's image is fixed: `start` refuses a request that fails this check, whatever
     /// the machine's state, before it asks the engine.
     #[must_use]
     pub(crate) fn names_the_image_of(&self, request: &Spec) -> bool {
-        self.image.name == request.image.name
-            && (request.image.digest.is_none() || self.image.digest == request.image.digest)
+        !request.image.chosen
+            || (self.image.name == request.image.name
+                && (request.image.digest.is_none() || self.image.digest == request.image.digest))
     }
 
     /// Returns whether a machine booted with this spec runs with the settings of `request`: the
@@ -281,7 +284,8 @@ impl Spec {
     }
 }
 
-/// The image a machine boots: its name as given, and the digest of the content it is pinned to.
+/// The image a machine boots: its name as given, the digest of the content it is pinned to, and
+/// whether the user chose it.
 ///
 /// A request may leave the digest out, and a fresh boot fills it in. A spec that carries one
 /// boots that content or fails.
@@ -295,11 +299,23 @@ pub struct ImageSpec {
     /// boot fills in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<Digest>,
+    /// Whether the user named the image: `mchn start --image`. An image not chosen boots a new
+    /// machine only, and a machine that exists keeps its own, so its record's image is never
+    /// compared with it. A record keeps the choice made when the machine was created: a restart
+    /// boots the record's image, flag included, and only a request's flag is ever read. The
+    /// field is written only when `true`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chosen: bool,
 }
 
 impl From<Image> for ImageSpec {
+    /// The image `name`, with no digest and not chosen.
     fn from(name: Image) -> Self {
-        Self { name, digest: None }
+        Self {
+            name,
+            digest: None,
+            chosen: false,
+        }
     }
 }
 
@@ -436,6 +452,7 @@ mod tests {
             image: ImageSpec {
                 name: Image::parse("ghcr.io/org/name:latest").unwrap(),
                 digest: Some(Digest::parse(&format!("sha256:{}", "a".repeat(64))).unwrap()),
+                chosen: false,
             },
             resources: Resources {
                 cpus: Some(2),
@@ -488,8 +505,12 @@ mod tests {
 
     #[test]
     fn names_the_image_of_counts_the_digest_only_when_the_request_names_one() {
+        // Chosen images, as `--image` sends them: an image not chosen is never compared.
         let request = Spec {
-            image: Image::parse("ghcr.io/org/name:latest").unwrap().into(),
+            image: ImageSpec {
+                chosen: true,
+                ..Image::parse("ghcr.io/org/name:latest").unwrap().into()
+            },
             ..Spec::default()
         };
         let pinned_to = |hex: &str| Spec {
@@ -517,7 +538,10 @@ mod tests {
         // Another digest, or another image, names another image.
         assert!(!stored.names_the_image_of(&pinned_to("b")));
         let other_image = Spec {
-            image: Image::parse("ghcr.io/org/other:latest").unwrap().into(),
+            image: ImageSpec {
+                chosen: true,
+                ..Image::parse("ghcr.io/org/other:latest").unwrap().into()
+            },
             ..request.clone()
         };
         assert!(!stored.names_the_image_of(&other_image));
@@ -529,6 +553,7 @@ mod tests {
             image: ImageSpec {
                 name: Image::parse("ghcr.io/org/name:latest").unwrap(),
                 digest: Some(Digest::parse(&format!("sha256:{}", "a".repeat(64))).unwrap()),
+                chosen: false,
             },
             resources: Resources {
                 cpus: Some(2),

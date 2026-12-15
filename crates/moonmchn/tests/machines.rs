@@ -266,12 +266,12 @@ fn start_refuses_a_request_pinning_another_digest() {
     let (dir, client) = daemon();
     client.machine_start("alpha", spec()).unwrap();
 
-    let other = pin(spec(), &format!("sha256:{}", "a".repeat(64)));
+    let other = chosen(pin(spec(), &format!("sha256:{}", "a".repeat(64))));
 
     // Another digest is another image. The text is `start_refuses_another_image`'s to pin.
     let message = error_message(client.machine_start("alpha", other));
     assert!(
-        message.starts_with("machine alpha was created from "),
+        message.starts_with("machine \"alpha\" was created from image "),
         "{message}"
     );
     assert_eq!(spec_in(dir.path(), "alpha"), pinned());
@@ -548,14 +548,14 @@ fn a_failed_machine_that_will_not_boot_names_delete() {
 fn start_refuses_another_image() {
     let (dir, client) = daemon();
     client.machine_start("alpha", spec()).unwrap();
-    let other = Spec {
+    let other = chosen(Spec {
         image: Image::parse("ghcr.io/org/other:latest").unwrap().into(),
         ..spec()
-    };
+    });
 
     assert_eq!(
         error_message(client.machine_start("alpha", other.clone())),
-        "machine alpha was created from ghcr.io/org/name:latest; run `mchn delete alpha` to start it from another image"
+        "machine \"alpha\" was created from image \"ghcr.io/org/name:latest\"; run `mchn delete alpha && mchn start alpha --image ghcr.io/org/other:latest` to delete it and start it from the other image"
     );
 
     // A stopped machine is refused too, from its record alone: the engine is never asked.
@@ -564,12 +564,35 @@ fn start_refuses_another_image() {
     let message = error_message(client.machine_start("dormant-image", other));
 
     assert!(
-        message.starts_with("machine dormant-image was created from "),
+        message.starts_with("machine \"dormant-image\" was created from image "),
         "{message}"
     );
     assert_eq!(read_marker(dir.path(), "dormant-image"), MARKER);
     let calls = common::calls("dormant-image");
     assert!(calls.is_empty(), "{calls:?}");
+}
+
+#[test]
+fn a_bare_start_keeps_the_machines_own_image() {
+    let (dir, client) = daemon();
+    let own = pin(
+        Spec {
+            image: Image::parse("ghcr.io/org/custom:1").unwrap().into(),
+            ..spec()
+        },
+        &format!("sha256:{}", "a".repeat(64)),
+    );
+    fs::write(common::marker(dir.path(), "dormant-own"), marker_text(&own)).unwrap();
+
+    // `spec()` names another image, not chosen, as the CLI fills in the default one without
+    // `--image`.
+    let started = client.machine_start("dormant-own", spec());
+
+    assert!(
+        matches!(started, Ok(MachineStart::Started(_))),
+        "{started:?}"
+    );
+    assert_eq!(spec_in(dir.path(), "dormant-own"), own);
 }
 
 #[test]
@@ -1716,6 +1739,17 @@ fn spec() -> Spec {
 /// fake engine's digest.
 fn pinned() -> Spec {
     pin(spec(), &format!("sha256:{}", "f".repeat(64)))
+}
+
+/// `spec` with its image chosen, as `mchn start --image` sends it.
+fn chosen(spec: Spec) -> Spec {
+    Spec {
+        image: ImageSpec {
+            chosen: true,
+            ..spec.image
+        },
+        ..spec
+    }
 }
 
 /// `spec` with its image pinned to `digest`.

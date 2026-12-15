@@ -43,7 +43,8 @@ pub(crate) enum MachineCommand {
     Start {
         /// The machine's name
         name: String,
-        /// Boot this image, a registry reference or a docker save archive, in place of the default
+        /// Boot this image, a registry reference or a docker save archive. Without it, a machine
+        /// that exists keeps its own image, and a new one boots the default
         #[arg(long)]
         image: Option<String>,
     },

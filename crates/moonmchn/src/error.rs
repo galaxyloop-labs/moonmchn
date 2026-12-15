@@ -70,15 +70,18 @@ pub enum Error {
         name: String,
     },
     /// The request names another image than the one the machine was created from. A machine's
-    /// image is fixed: another image needs another machine.
+    /// image is fixed: another image needs another machine, so the message gives the commands
+    /// that delete this one and start the name from the requested image.
     #[error(
-        "machine {name} was created from {image}; run `mchn delete {name}` to start it from another image"
+        "machine {name:?} was created from image {image:?}; run `mchn delete {name} && mchn start {name} --image {requested}` to delete it and start it from the other image"
     )]
     MachineImageMismatch {
         /// The machine's name.
         name: String,
         /// The image the machine was created from, as its record names it.
         image: String,
+        /// The image the request names, pinned to its digest when the request carries one.
+        requested: String,
     },
     /// The engine reported the machine failed, and booting it as it is failed too: in
     /// `Machine::update` or in `Machine::power_on`.
