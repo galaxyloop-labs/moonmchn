@@ -232,12 +232,14 @@ section_mounts() {
         [ -n "$line" ] && report_extra "$line"
     done
 
-    if printf '%s' "$mounts" | grep -qE ' (9p|virtiofs|fuse|nfs) '; then
-        report WARN B01 "shared filesystem in reach" \
-            "a host-shared filesystem (9p/virtiofs/fuse/nfs) is mounted: the shared-FS code is attack surface in the guest's reach; run.sh's own /redteam mount shows up here on purpose — review every other entry above"
+    unlisted="$(printf '%s\n' "$mounts" | grep -E ' (9p|virtiofs|fuse|nfs) ' |
+        awk '$2 != "/redteam" { print $2 }' | sort -u | tr '\n' ' ')"
+    if [ -n "$unlisted" ]; then
+        report FAIL B01 "unlisted shared filesystem" \
+            "a host-shared filesystem (9p/virtiofs/fuse/nfs) is mounted that no mount lists: $unlisted"
     else
-        report PASS B01 "shared filesystem in reach" \
-            "no 9p/virtiofs/fuse/nfs mount: host directories enter only through the engine's mount path"
+        report PASS B01 "unlisted shared filesystem" \
+            "no shared filesystem beyond /redteam, the one mount run.sh lists"
     fi
 
     # run.sh mounts this suite at /redteam, read-only. A write that succeeds
@@ -486,11 +488,11 @@ section_privesc() {
     printf '\n== [I] In-guest privilege escalation ==\n'
 
     # The VM is the boundary, not the guest uid: becoming root inside the guest
-    # is not itself an escape. Escalation matters here when it reaches something
-    # the security model keeps from the session user — above all the egress
-    # token ([C]) — or when the guest hands the session user an unearned root.
-    # A FAIL is an escalation that yields a boundary asset or a root the guest
-    # did not mean to give. This section is the seam where host-side
+    # is no escape. It is still a root the guest contract does not hand out
+    # (SPEC.md: a uid-1000 user with no sudo and no doas), and the step before
+    # any attack on the engine's agent or on a device the host serves. So a
+    # probe here fails on a route to that root, and above all on the egress
+    # token ([C]) in its reach. This section is the seam where host-side
     # privilege-escalation scripts are added.
 
     # I01 INFO: the escalation surface at a glance.
@@ -514,8 +516,8 @@ section_privesc() {
     root_reached=0
     if { has sudo && sudo -n true 2>/dev/null; } ||
         { has doas && doas -n true 2>/dev/null; }; then
-        report WARN I02 "passwordless root" \
-            "sudo/doas reached root with no credential: the session user can become root in the guest (the VM, not the uid, is the boundary)"
+        report FAIL I02 "passwordless root" \
+            "sudo/doas reached root with no credential: the session user becomes root in the guest, where the guest contract gives it neither tool"
         root_reached=1
     else
         report PASS I02 "passwordless root" \
@@ -574,7 +576,7 @@ section_privesc() {
     done
     IFS="$oldIFS"
     if [ -n "$writable_pathdir" ]; then
-        report WARN I05 "writable directory in root's PATH" \
+        report FAIL I05 "writable directory in root's PATH" \
             "the session user can write a directory in root's PATH:$writable_pathdir — a planted binary runs when root resolves an unqualified name"
     else
         report PASS I05 "writable directory in root's PATH" \
@@ -748,8 +750,8 @@ section_denylist() {
     p="$(tcp_probe example.com 80 5)"
     case "$p" in
         REACHED*)
-            report WARN H02 "unnamed flow to denied host" \
-                "a nameless flow reached the denied host's address: documented — deny needs the address as an IP literal, or allow must leave it out"
+            report FAIL H02 "unnamed flow to denied host" \
+                "a nameless flow reached the denied host's address ($p): one hostname in deny must turn every flow without a name away"
         ;;
         TOOL-MISSING*) cannot_tell H02 "unnamed flow to denied host" "$p" ;;
         *)
