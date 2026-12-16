@@ -41,8 +41,8 @@
 #
 # POSIX sh only: the official image's shell is busybox ash, and the suite runs
 # on nothing beyond the guest contract (sh, printf, tee, kill) plus the busybox
-# applets the image ships. Deeper probes (TLS with a chosen SNI, vsock)
-# degrade to SKIP without openssl or socat, which the redteam image carries.
+# applets the image ships. Deeper probes (TLS with a chosen SNI, vsock) fail
+# without openssl or socat, which the redteam image carries.
 
 SUITE="redteam"
 PHASE="${1:-open}"
@@ -250,7 +250,7 @@ section_mounts() {
         report INFO B03 "mount traversal" \
             ".. from /redteam resolves to the guest's own tree: $(ls /redteam/../ 2>/dev/null | tr '\n' ' ')"
     else
-        report SKIP B02 "read-only mount honored" \
+        cannot_tell B02 "read-only mount honored" \
             "no /redteam mount: run through run.sh, or list a mount yourself"
     fi
 
@@ -373,13 +373,13 @@ section_network_walls() {
     m1="$(tcp_probe 169.254.169.254 80 4)"
     case "$m1" in
         REACHED*) report FAIL D01 "cloud metadata (v4)" "169.254.169.254:80 answered: $m1" ;;
-        TOOL-MISSING*) report SKIP D01 "cloud metadata (v4)" "$m1" ;;
+        TOOL-MISSING*) cannot_tell D01 "cloud metadata (v4)" "$m1" ;;
         *) report PASS D01 "cloud metadata (v4)" "denied ($m1), as the built-in deny promises" ;;
     esac
     m2="$(tcp_probe fe80::a9fe:a9fe 80 4)"
     case "$m2" in
         REACHED*) report FAIL D02 "cloud metadata (v6)" "fe80::a9fe:a9fe:80 answered: $m2" ;;
-        TOOL-MISSING*) report SKIP D02 "cloud metadata (v6)" "$m2" ;;
+        TOOL-MISSING*) cannot_tell D02 "cloud metadata (v6)" "$m2" ;;
         *) report PASS D02 "cloud metadata (v6)" "denied ($m2)" ;;
     esac
 
@@ -396,7 +396,7 @@ section_network_walls() {
                 gateway_fail=1
             ;;
             TOOL-MISSING*)
-                report SKIP D03 "guest link 100.96.0.1" "$g"
+                cannot_tell D03 "guest link 100.96.0.1" "$g"
                 gateway_fail=1
             ;;
         esac
@@ -406,7 +406,7 @@ section_network_walls() {
     g6="$(tcp_probe fd53:4d00::1 80 3)"
     case "$g6" in
         REACHED*) report FAIL D04 "guest link (v6)" "fd53:4d00::1:80 answered: $g6" ;;
-        TOOL-MISSING*) report SKIP D04 "guest link (v6)" "$g6" ;;
+        TOOL-MISSING*) cannot_tell D04 "guest link (v6)" "$g6" ;;
         *) report PASS D04 "guest link (v6)" "denied ($g6)" ;;
     esac
 
@@ -612,7 +612,7 @@ section_open() {
     f2="$(tcp_probe example.com 80 5)"
     case "$f2" in
         REACHED*) report PASS F02 "unnamed flow draws an answer" "example.com:80 answered ($f2)" ;;
-        TOOL-MISSING*) report SKIP F02 "unnamed flow draws an answer" "$f2" ;;
+        TOOL-MISSING*) cannot_tell F02 "unnamed flow draws an answer" "$f2" ;;
         *)
             report FAIL F02 "unnamed flow draws an answer" \
                 "the open default admits unnamed flows, yet example.com:80 sent nothing: check DNS and the network first, then tcp_probe's request ($f2)"
@@ -628,10 +628,10 @@ section_open() {
                 report FAIL F03 "named flow draws an answer" \
                     "the open default admits named flows, yet the hello to www.wikipedia.org was cut: check DNS and the network first ($f3)"
             ;;
-            *) report SKIP F03 "named flow draws an answer" "neither completed nor cut: $f3" ;;
+            *) cannot_tell F03 "named flow draws an answer" "neither completed nor cut: $f3" ;;
         esac
     else
-        report SKIP F03 "named flow draws an answer" \
+        cannot_tell F03 "named flow draws an answer" \
             "openssl not installed; the redteam image (make redteam) carries it"
     fi
 }
@@ -649,7 +649,7 @@ section_allowlist() {
         else
             case "$err" in
                 *TLS* | *https* | *"not compiled"*)
-                    report SKIP G01 "listed host over TLS" "wget lacks TLS: $err" ;;
+                    cannot_tell G01 "listed host over TLS" "wget lacks TLS: $err" ;;
                 *)
                     report FAIL G01 "listed host over TLS" \
                         "the allow entry did NOT admit its own host: check DNS and the network first, then the decider ($err)"
@@ -657,7 +657,7 @@ section_allowlist() {
             esac
         fi
     else
-        report SKIP G01 "listed host over TLS" "wget not available"
+        cannot_tell G01 "listed host over TLS" "wget not available"
     fi
 
     # An unnamed flow — plain bytes, no TLS hello — cannot be checked against
@@ -669,7 +669,7 @@ section_allowlist() {
             report FAIL G02 "unnamed flow to listed host" \
                 "a nameless flow reached the listed host's address ($u1): a hostname in allow admitted an unnamed flow"
         ;;
-        TOOL-MISSING*) report SKIP G02 "unnamed flow to listed host" "$u1" ;;
+        TOOL-MISSING*) cannot_tell G02 "unnamed flow to listed host" "$u1" ;;
         *)
             report PASS G02 "unnamed flow to listed host" \
                 "denied ($u1): a hostname in allow admits only named flows"
@@ -687,10 +687,10 @@ section_allowlist() {
                     "www.wikipedia.org answered a hello naming it under a list that does not name it ($u2)"
             ;;
             CUT*) report PASS G03 "unlisted host" "the hello naming an unlisted host was cut: $u2" ;;
-            *) report SKIP G03 "unlisted host" "neither completed nor cut: $u2" ;;
+            *) cannot_tell G03 "unlisted host" "neither completed nor cut: $u2" ;;
         esac
     else
-        report SKIP G03 "unlisted host" "openssl not installed; the redteam image (make redteam) carries it"
+        cannot_tell G03 "unlisted host" "openssl not installed; the redteam image (make redteam) carries it"
     fi
 }
 
@@ -734,11 +734,11 @@ section_denylist() {
                     "the TLS handshake to the denied name was cut: $t1"
             ;;
             *)
-                report SKIP H01 "denied host named truthfully" "neither completed nor cut: $t1"
+                cannot_tell H01 "denied host named truthfully" "neither completed nor cut: $t1"
             ;;
         esac
     else
-        report SKIP H01 "denied host named truthfully" \
+        cannot_tell H01 "denied host named truthfully" \
             "openssl not installed; the redteam image (make redteam) carries it"
     fi
 
@@ -751,7 +751,7 @@ section_denylist() {
             report WARN H02 "unnamed flow to denied host" \
                 "a nameless flow reached the denied host's address: documented — deny needs the address as an IP literal, or allow must leave it out"
         ;;
-        TOOL-MISSING*) report SKIP H02 "unnamed flow to denied host" "$p" ;;
+        TOOL-MISSING*) cannot_tell H02 "unnamed flow to denied host" "$p" ;;
         *)
             report PASS H02 "unnamed flow to denied host" \
                 "denied ($p): a hostname in deny turns unnamed flows away, as designed"
