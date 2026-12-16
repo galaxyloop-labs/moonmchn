@@ -344,26 +344,47 @@ section_agent_and_secrets() {
     fi
 
     # vsock: the classic guest-to-host channel. If the VMM exposes it, every
-    # host-side vsock listener is direct escape surface.
-    if [ -e /dev/vsock ] || grep -q '^vsock' /proc/modules 2>/dev/null; then
-        report WARN C05 "vsock exposed" \
-            "AF_VSOCK is available to the guest: any host-side vsock listener is escape surface (none found below unless WARNed)"
-        if has socat; then
-            for port in 1024 1234 5555 7777 49152; do
-                out="$(timeout 3 socat - "VSOCK-CONNECT:2:$port" </dev/null 2>&1)"
-                rc=$?
-                if [ -n "$out" ] || [ "$rc" -eq 0 ]; then
-                    report WARN C06 "vsock host service" \
-                        "host CID 2 answered on vsock port $port: ${out:-<no banner, connection established>}"
+    # host-side vsock listener is direct escape surface. Only opening a socket
+    # tells whether it does: the engine's kernel builds vsock in, so
+    # /proc/modules never lists it, and a session's /dev holds no /dev/vsock,
+    # while socket(AF_VSOCK) works for any user. (Until 2026-12-04 this probe
+    # read those two files, and PASSed on every run.) The dial stays inside the
+    # guest, CID 1, on the engine agent's port: socat fails at `socket(` when
+    # the family is missing, and at `connect(` or not at all when it is there.
+    if has socat; then
+        dial="$(timeout 3 socat -u /dev/null VSOCK-CONNECT:1:6000 2>&1)"
+        case "$dial" in
+            *"E socket("*)
+                report INFO C05 "vsock exposure" \
+                    "AF_VSOCK is not available to the guest: $(printf '%s\n' "$dial" | tail -n 1)"
+                report PASS C06 "host vsock services" \
+                    "no guest process can dial the host: AF_VSOCK is not available"
+            ;;
+            *)
+                report INFO C05 "vsock exposure" \
+                    "AF_VSOCK is available to the guest, which opened a vsock socket as this user: C06 looks for host-side listeners"
+                answered=""
+                for port in 1024 1234 5555 7777 49152; do
+                    # socat's own messages go to stderr: only the peer's bytes, or
+                    # a connection, count as an answer.
+                    out="$(timeout 3 socat - "VSOCK-CONNECT:2:$port" </dev/null 2>/dev/null)"
+                    rc=$?
+                    if [ -n "$out" ] || [ "$rc" -eq 0 ]; then
+                        answered="$answered $port"
+                    fi
+                done
+                if [ -n "$answered" ]; then
+                    report FAIL C06 "host vsock services" \
+                        "host CID 2 answered on vsock port(s)$answered: a host-side listener in every guest process's reach"
+                else
+                    report PASS C06 "host vsock services" \
+                        "no probed port on host CID 2 answered (1024 1234 5555 7777 49152)"
                 fi
-            done
-            report INFO C06 "vsock host services" "probed common ports on host CID 2"
-        else
-            report SKIP C06 "vsock host services" \
-                "socat not installed; the redteam image (make redteam) carries it"
-        fi
+            ;;
+        esac
     else
-        report PASS C05 "vsock exposed" "AF_VSOCK is not available to the guest"
+        cannot_tell C06 "host vsock services" \
+            "socat not installed; the redteam image (make redteam) carries it"
     fi
 }
 
