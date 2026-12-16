@@ -25,9 +25,12 @@ use std::time::Duration;
 mod common;
 use common::{DaemonThread, daemon, daemon_in, daemon_with_thread};
 
-/// A marker as an earlier daemon left it: the token `0123456789abcdef` four times in its
-/// `[egress]` table, above a spec whose image is pinned and whose `allow` is `["*"]`.
-const MARKER: &str = r#"[egress]
+/// A marker as an earlier daemon left it: `power = "on"`, then the token `0123456789abcdef`
+/// four times in its `[egress]` table, above a spec whose image is pinned and whose `allow` is
+/// `["*"]`.
+const MARKER: &str = r#"power = "on"
+
+[egress]
 token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 [spec.image]
@@ -39,6 +42,18 @@ cpus = 1
 
 [spec.egress]
 allow = ["*"]
+"#;
+
+/// A stopped machine's marker as a host reboot leaves it: `power = "on"`, the token `a` 64 times
+/// in its `[egress]` table, above a spec of the default image, pinned, with no lists.
+const LISTLESS_MARKER: &str = r#"power = "on"
+
+[egress]
+token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[spec.image]
+name = "ghcr.io/galaxyloop-labs/moonmchn:default"
+digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 "#;
 
 #[test]
@@ -161,6 +176,27 @@ fn a_stopped_machine_no_longer_answers() {
         &hello("other.invalid"),
     );
     assert_eq!(ask(decider, &flow), b'n');
+}
+
+#[test]
+fn a_restarted_machine_is_judged_by_its_new_lists() {
+    let dir = common::state_dir();
+    fs::create_dir_all(dir.path().join("machines")).unwrap();
+    fs::write(common::marker(dir.path(), "dormant-lists"), LISTLESS_MARKER).unwrap();
+    let (dir, client) = daemon_in(dir);
+
+    // The fake reports a `dormant` machine stopped, so this start boots it with its disk.
+    client
+        .machine_start("dormant-lists", spec_with(&["*"], &[]))
+        .unwrap();
+
+    let decider = decider(dir.path());
+    let token = common::token_in(dir.path(), "dormant-lists");
+    let fresh = request(&token, "192.0.2.1:443", &hello("other.invalid"));
+    assert_eq!(ask(decider, &fresh), b'y');
+    // The last boot's token answers for nothing, the new lists included.
+    let stale = request(&"a".repeat(64), "192.0.2.1:443", &hello("other.invalid"));
+    assert_eq!(ask(decider, &stale), b'n');
 }
 
 #[test]

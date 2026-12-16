@@ -44,7 +44,7 @@ pub enum Error {
     },
     /// The engine cannot report the machine.
     #[error(
-        "the engine cannot report machine {name}; retry, or run `mchn machine stop {name}` to discard it"
+        "the engine cannot report machine {name}; retry, or run `mchn delete {name} --force` to discard it"
     )]
     MachineUnknown {
         /// The machine's name.
@@ -63,9 +63,61 @@ pub enum Error {
     },
     /// The machine is running with a different configuration than requested.
     #[error(
-        "machine {name} is running with a different configuration; run `mchn machine stop {name}` to discard it, then start it again"
+        "machine {name} is running with a different configuration; run `mchn stop {name}`, then start it again"
     )]
     MachineConfigMismatch {
+        /// The machine's name.
+        name: String,
+    },
+    /// The request names another image than the one the machine was created from. A machine's
+    /// image is fixed: another image needs another machine, so the message gives the commands
+    /// that delete this one and start the name from the requested image.
+    #[error(
+        "machine {name:?} was created from image {image:?}; run `mchn delete {name} && mchn start {name} --image {requested}` to delete it and start it from the other image"
+    )]
+    MachineImageMismatch {
+        /// The machine's name.
+        name: String,
+        /// The image the machine was created from, as its record names it.
+        image: String,
+        /// The image the request names, pinned to its digest when the request carries one.
+        requested: String,
+    },
+    /// A request for an ephemeral machine names a durable one. The kind is fixed at creation,
+    /// and a durable machine's disk is never discarded by a start: the user deletes it first,
+    /// or picks a name no machine has. The suggested delete has no `--force`, so a running
+    /// machine is refused and stopped by hand before its disk goes.
+    #[error(
+        "machine {name} is not ephemeral; run `mchn delete {name} && mchn start {name} --ephemeral` to delete it and start it again as ephemeral, or pick another name"
+    )]
+    MachineIsDurable {
+        /// The machine's name.
+        name: String,
+    },
+    /// A request for a durable machine names an ephemeral one. The kind is fixed at creation:
+    /// the user asks for it as it is, or stops it, which deletes it and frees the name.
+    #[error(
+        "machine {name} is ephemeral; pass `--ephemeral`, or run `mchn stop {name}` to discard it"
+    )]
+    MachineIsEphemeral {
+        /// The machine's name.
+        name: String,
+    },
+    /// The engine reported the machine failed, and booting it as it is failed too: in
+    /// `Machine::update` or in `Machine::power_on`.
+    #[error("machine {name} failed to start: {message}; run `mchn delete {name}` to remove it")]
+    MachineFailed {
+        /// The machine's name.
+        name: String,
+        /// The text of the error that refused the boot.
+        message: String,
+    },
+    /// The machine's record is empty or does not parse, so `start` cannot tell what the machine
+    /// holds.
+    #[error(
+        "the record of machine {name} cannot be read; run `mchn delete {name}` to remove the machine"
+    )]
+    MachineRecordUnreadable {
         /// The machine's name.
         name: String,
     },
@@ -103,7 +155,7 @@ pub enum Error {
     },
     /// The engine failed to boot a machine, and deleting it failed too.
     #[error(
-        "the engine failed to boot {name}: {boot}; deleting it failed too: {cleanup}; run `mchn machine stop {name}`"
+        "the engine failed to boot {name}: {boot}; deleting it failed too: {cleanup}; run `mchn delete {name}`"
     )]
     MachineLeftover {
         /// The machine's name.
@@ -116,6 +168,20 @@ pub enum Error {
     /// The requested machine could not be found.
     #[error("machine {name} not found")]
     MachineNotFound {
+        /// The machine's name.
+        name: String,
+    },
+    /// The machine is stopped, as its record says, so it takes no session until it starts
+    /// again.
+    #[error("machine {name} is stopped; run `mchn start {name}`")]
+    MachineStopped {
+        /// The machine's name.
+        name: String,
+    },
+    /// A delete without `--force` found the machine running, starting or paused: deleting it
+    /// would take its disk from under whoever is using it.
+    #[error("machine {name} is running; run `mchn stop {name}` first, or pass `--force`")]
+    MachineRunning {
         /// The machine's name.
         name: String,
     },

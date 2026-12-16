@@ -39,7 +39,9 @@ mchn daemon start                    # starts the daemon in the background
 mchn start dev                       # boots a machine named dev from the official image
 mchn shell dev                       # opens a shell in it
 mchn exec dev -- uname -a            # runs one command in it
-mchn stop dev                        # stops it and discards its disk
+mchn stop dev                        # stops it; its disk stays for the next start
+mchn delete dev                      # deletes it and its disk; --force while it runs
+mchn start scratch --ephemeral       # boots a one-off machine; its stop deletes it
 mchn --help                          # shows all the commands
 ```
 

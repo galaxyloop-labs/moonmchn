@@ -43,14 +43,26 @@ pub(crate) enum MachineCommand {
     Start {
         /// The machine's name
         name: String,
-        /// Boot this image, a registry reference or a docker save archive, in place of the default
+        /// Boot this image, a registry reference or a docker save archive. Without it, a machine
+        /// that exists keeps its own image, and a new one boots the default
         #[arg(long)]
         image: Option<String>,
+        /// Create a one-off machine: its stop deletes it
+        #[arg(long)]
+        ephemeral: bool,
     },
-    /// Stop a machine and discard its disks
+    /// Stop a machine; its disk stays for the next start
     Stop {
         /// The machine's name
         name: String,
+    },
+    /// Delete a machine and its disk
+    Delete {
+        /// The machine's name
+        name: String,
+        /// Delete it even while it runs; everyone inside is told first
+        #[arg(long)]
+        force: bool,
     },
     /// Show a machine's state; --extended adds its configuration
     Status {
@@ -241,7 +253,18 @@ mod tests {
 
         assert!(matches!(
             cli.command,
-            Command::Machine(MachineCommand::Start { name, image: None }) if name == "x"
+            Command::Machine(MachineCommand::Start { name, image: None, ephemeral: false })
+                if name == "x"
+        ));
+    }
+
+    #[test]
+    fn parses_machine_start_with_ephemeral() {
+        let cli = Cli::try_parse_from(["mchn", "start", "x", "--ephemeral"]).unwrap();
+
+        assert!(matches!(
+            cli.command,
+            Command::Machine(MachineCommand::Start { name, ephemeral: true, .. }) if name == "x"
         ));
     }
 
@@ -251,7 +274,7 @@ mod tests {
 
         assert!(matches!(
             cli.command,
-            Command::Machine(MachineCommand::Start { name, image: Some(image) })
+            Command::Machine(MachineCommand::Start { name, image: Some(image), .. })
                 if name == "x" && image == "./guest.tar"
         ));
     }
@@ -283,6 +306,26 @@ mod tests {
     fn machine_exec_requires_a_command_after_double_dash() {
         assert!(Cli::try_parse_from(["mchn", "exec", "x"]).is_err());
         assert!(Cli::try_parse_from(["mchn", "exec", "x", "true"]).is_err());
+    }
+
+    #[test]
+    fn parses_machine_delete() {
+        let cli = Cli::try_parse_from(["mchn", "delete", "x"]).unwrap();
+
+        assert!(matches!(
+            cli.command,
+            Command::Machine(MachineCommand::Delete { name, force: false }) if name == "x"
+        ));
+    }
+
+    #[test]
+    fn parses_machine_delete_with_force() {
+        let cli = Cli::try_parse_from(["mchn", "delete", "x", "--force"]).unwrap();
+
+        assert!(matches!(
+            cli.command,
+            Command::Machine(MachineCommand::Delete { name, force: true }) if name == "x"
+        ));
     }
 
     #[test]
