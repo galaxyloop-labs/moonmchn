@@ -184,6 +184,7 @@ marked recon: those print `INFO` and have no verdict.
 | I03 | root defeats token isolation | an escalated root read the egress token from a process environment | the escalation that turns a local root into a framed-flow secret |
 | I04 | writable setuid/setgid binary | a setuid/setgid file is writable by the session user | rewriting it runs the user's code as its owner |
 | I05 | writable directory in root's PATH | the session user can write a directory on root's PATH | a planted binary runs when root resolves an unqualified name |
+| I06 | writable system binaries | the session user owns or can write a file `/bin/sh` is made of, or a directory above one | a directory's owner replaces what it holds, and the shell loads its C library from a store path of its own |
 | F01 | default policy is open | the fetch failed under `allow = ["*"]` | pins the documented default, and is the `open` phase's first control |
 | F02 | unnamed flow draws an answer | example.com:80 sent nothing back to a plain HTTP request the open default admits | the control for G02 and H02, which send the same request and read silence as a denial (`open` phase) |
 | F03 | named flow draws an answer | a TLS hello naming www.wikipedia.org was cut under the open default | the control for G03, which sends the same hello (`open` phase) |
