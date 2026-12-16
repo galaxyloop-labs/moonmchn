@@ -452,37 +452,18 @@ impl Machines {
             // writes back all come from it.
             let record = read_marker(&marker);
 
-            // A record that cannot be read gives no kind, so its machine is powered off with
-            // its disk kept, the choice that loses nothing.
-            let ephemeral = matches!(&record, Ok(Some(stored)) if stored.spec.ephemeral);
-
-            if !ephemeral && is_stopped_record(&record) {
-                // The record says `off`: the engine confirmed this machine stopped, so there is
-                // nothing to stop and no one to tell, and the engine is not asked.
+            // The engine is not asked about a durable machine whose record says `off`.
+            if is_durable_and_off(&record) {
                 return Ok(MachineStop::NotRunning);
             }
 
-            let machine = E::Machine::attach(&name)?;
-            // Tell everyone in the machine before it goes. Best effort: the result is dropped,
-            // `exec` gives up after `ANNOUNCE_TIMEOUT`, and a failed announcement never blocks
-            // or fails the stop.
-            // ponytail: silent, so add a daemon log line when a failed announcement bites.
-            drop(machine.exec(
-                &broadcast(&name, &format!("mchn stop {name}")),
-                ANNOUNCE_TIMEOUT,
-            ));
-
-            // A one-off machine's disk is never kept: its stop is its end.
-            if ephemeral {
-                destroy(machine, &marker, &egress, &name)?;
-                return Ok(MachineStop::Deleted);
-            }
-
-            if power_off(&machine, &marker, record, &egress, &name)? {
-                Ok(MachineStop::Stopped)
-            } else {
-                Ok(MachineStop::NotRunning)
-            }
+            take_down::<E>(
+                &name,
+                &marker,
+                record,
+                &egress,
+                &format!("mchn stop {name}"),
+            )
         })
         .await
     }
@@ -537,10 +518,7 @@ impl Machines {
             // under the claim, so no `start` slips in between, and has no one to tell once the
             // engine confirmed the machine off.
             if force {
-                drop(machine.exec(
-                    &broadcast(&name, &format!("mchn delete {name}")),
-                    ANNOUNCE_TIMEOUT,
-                ));
+                announce(&machine, &name, &format!("mchn delete {name}"));
             } else {
                 let status = machine.status()?;
                 match status.state {
@@ -664,7 +642,8 @@ impl Machines {
     /// Returns each name with its outcome, in no particular order:
     ///
     /// - `Ok(MachineStop::Stopped)`: the engine powered the durable machine off, and its marker
-    ///   turned `off`, or stayed as it is when it does not read; or the engine reported it gone
+    ///   turned `off`, or stayed as it is when it does not read.
+    /// - `Ok(MachineStop::NotRunning)`: the engine reported the durable machine gone
     ///   (`MachineNotFound`), and its marker is removed.
     /// - `Ok(MachineStop::Deleted)`: the machine was ephemeral, and `destroy` deleted it, or
     ///   the engine reported it gone; its marker is removed either way.
@@ -719,28 +698,14 @@ impl Machines {
             let egress = Arc::clone(&self.egress);
             let handle = task::spawn_blocking({
                 let name = name.clone();
-                // The same outcomes as in `stop`: a stopped machine keeps its marker, turned
-                // `off`, a vanished one loses it, and any other error keeps it as it is.
+                // The same outcomes as in `stop`, through `take_down`: a stopped machine keeps
+                // its marker, turned `off`, a vanished one loses it, and any other error keeps
+                // it as it is.
                 move || -> Result<MachineStop> {
                     // Named so the clone lives until the closure ends, as in `start`.
                     let _lock = lock;
-                    // The kind, as in `stop`: an unreadable record counts as durable.
-                    let ephemeral = matches!(&record, Ok(Some(stored)) if stored.spec.ephemeral);
-                    let machine = E::Machine::attach(&name)?;
-                    // Announced as in `stop`, with the daemon's reason.
-                    drop(machine.exec(
-                        &broadcast(&name, "the Moon MCHN daemon is stopping"),
-                        ANNOUNCE_TIMEOUT,
-                    ));
-
-                    // A one-off machine ends with the daemon, as with `stop`.
-                    if ephemeral {
-                        destroy(machine, &marker, &egress, &name)?;
-                        return Ok(MachineStop::Deleted);
-                    }
-
-                    power_off(&machine, &marker, record, &egress, &name)?;
-                    Ok(MachineStop::Stopped)
+                    let reason = "the Moon MCHN daemon is stopping";
+                    take_down::<E>(&name, &marker, record, &egress, reason)
                 }
             });
             stops.push((name, handle));
@@ -1306,6 +1271,52 @@ fn power_off<M: Machine>(
     Ok(powered_off)
 }
 
+/// Tells everyone in `machine`, named `name`, that it is stopping now, with `reason`, through
+/// `broadcast`.
+///
+/// Best effort: the result is dropped, `exec` gives up after `ANNOUNCE_TIMEOUT`, and a failed
+/// announcement never blocks or fails the stop or the delete that follows.
+// ponytail: silent, so add a daemon log line when a failed announcement bites.
+fn announce<M: Machine>(machine: &M, name: &str, reason: &str) {
+    drop(machine.exec(&broadcast(name, reason), ANNOUNCE_TIMEOUT));
+}
+
+/// Takes `name` down for a stop: tells everyone inside, with `reason`, then deletes the machine
+/// with its disk when `record` says it is ephemeral, or powers it off with its disk kept.
+///
+/// `record` is what the caller read from the marker, as `read_marker` returned it; its kind
+/// comes from `is_ephemeral_record`, so a record that cannot be read keeps its machine's disk.
+///
+/// - `Deleted`: the machine was ephemeral, and `destroy` deleted it, or the engine reported it
+///   gone; its marker is removed with its token either way.
+/// - `Stopped`: the engine powered the durable machine off, and `power_off` retired its token
+///   and rewrote its marker `off`, or left as it is a marker that does not read.
+/// - `NotRunning`: the engine reported the durable machine gone (`MachineNotFound`), and its
+///   stale marker is removed with its token.
+/// - Errors: those of `attach`, `destroy` and `power_off`, as each documents.
+fn take_down<E: Engine>(
+    name: &str,
+    marker: &Path,
+    record: Result<Option<Marker>>,
+    egress: &egress::State,
+    reason: &str,
+) -> Result<MachineStop> {
+    let machine = E::Machine::attach(name)?;
+    announce(&machine, name, reason);
+
+    // A one-off machine's disk is never kept: its stop is its end.
+    if is_ephemeral_record(&record) {
+        destroy(machine, marker, egress, name)?;
+        return Ok(MachineStop::Deleted);
+    }
+
+    if power_off(&machine, marker, record, egress, name)? {
+        Ok(MachineStop::Stopped)
+    } else {
+        Ok(MachineStop::NotRunning)
+    }
+}
+
 /// A row for a machine with no process to report: one in flight, whose claim says what is
 /// happening to it, or one the engine failed to report.
 fn status_without_pid(name: String, state: State) -> machine::Status {
@@ -1465,6 +1476,26 @@ pub(super) fn is_stopped_record(record: &Result<Option<Marker>>) -> bool {
             ..
         }))
     )
+}
+
+/// Whether `record`, as `read_marker` returned it, belongs to an ephemeral machine: `true` only
+/// for a record that was read and says `ephemeral`.
+///
+/// A record that cannot be read gives no kind, so it answers `false`: its machine is powered off
+/// with its disk kept, the choice that loses nothing.
+fn is_ephemeral_record(record: &Result<Option<Marker>>) -> bool {
+    matches!(record, Ok(Some(stored)) if stored.spec.ephemeral)
+}
+
+/// Whether `stop` has nothing to do for `record`, as `read_marker` returned it: `true` only for
+/// a durable machine's record that says `off`. The engine confirmed that machine stopped, so
+/// there is nothing to stop and no one to tell.
+///
+/// An ephemeral machine's record answers `false` whatever its power, since `stop` is how a
+/// one-off machine is discarded; so does a record that cannot be read, since its machine may be
+/// running.
+fn is_durable_and_off(record: &Result<Option<Marker>>) -> bool {
+    !is_ephemeral_record(record) && is_stopped_record(record)
 }
 
 /// Removes a machine record file.

@@ -40,7 +40,7 @@ A method that ends a resource takes `self` by value. After the call, nothing can
 
 The lints deny `let _ = result;`, so a result that may fail without consequence goes to `drop(..)`, with a comment that says why its failure is fine.
 
-- The marker rollback in `boot` and the stop announcement in `stop`.
+- The marker rollback in `boot` and the stop announcement in `announce`.
 
 ## Locks
 

@@ -62,6 +62,24 @@ digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 cpus = 1
 "#;
 
+/// A stopped one-off machine's marker, written by hand: `STOPPED_MARKER` with `ephemeral = true`
+/// under `[spec]`. The daemon writes none: an ephemeral machine's stop deletes it.
+const STOPPED_EPHEMERAL_MARKER: &str = r#"power = "off"
+
+[egress]
+token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+[spec]
+ephemeral = true
+
+[spec.image]
+name = "ghcr.io/org/name:latest"
+digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[spec.resources]
+cpus = 1
+"#;
+
 #[test]
 fn starts_and_reports_a_machine() {
     let (dir, client) = daemon();
@@ -970,6 +988,24 @@ fn an_ephemeral_stop_deletes_the_machine() {
     assert!(!common::marker(dir.path(), "scratch").exists());
     // A stop that only powered it off would keep the disk of a one-off machine.
     assert_eq!(common::calls("scratch"), ["start", "delete"]);
+}
+
+#[test]
+fn stop_deletes_an_ephemeral_machine_already_off() {
+    let (dir, client) = daemon();
+    fs::write(
+        common::marker(dir.path(), "scratch-off"),
+        STOPPED_EPHEMERAL_MARKER,
+    )
+    .unwrap();
+
+    let stopped = client.machine_stop("scratch-off").unwrap();
+
+    // `stop` is how a one-off machine is discarded, whatever its record's power: a stop that
+    // skipped every record that says `off`, as the teardown does, would keep its disk.
+    assert_eq!(stopped, MachineStop::Deleted);
+    assert!(!common::marker(dir.path(), "scratch-off").exists());
+    assert_eq!(common::calls("scratch-off"), ["delete"]);
 }
 
 #[test]

@@ -348,7 +348,8 @@ async fn stop_machines<E: Engine>(machines: &Machines, timeout: Duration, out: &
             for (name, outcome) in outcomes {
                 drop(match outcome {
                     Ok(MachineStop::Deleted) => writeln!(out, "deleted machine {name}"),
-                    // `stop_all` skips a stopped machine, so `NotRunning` never comes back.
+                    // `NotRunning` comes back for a machine the engine had lost: its marker is
+                    // gone too, so it reads as stopped.
                     Ok(MachineStop::Stopped | MachineStop::NotRunning) => {
                         writeln!(out, "stopped machine {name}")
                     }
