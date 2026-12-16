@@ -26,8 +26,8 @@
 //!   blocking thread pool through `spawn_blocking`, so a slow boot never stalls other requests.
 //! - One `Mutex` guards the in-flight map, and the flag that closes admission, for the whole
 //!   daemon. It is held for a single `get`, `insert` or `remove` at a time, never across an
-//!   `.await`. The only I/O under it is in `close`, which reads the directory and each record
-//!   in it.
+//!   `.await`. The only I/O under it is in an unforced `close`, which reads the directory and
+//!   each record in it.
 //! - The claim, an entry in that map, is what serializes operations on one name. Operations on
 //!   different names run in parallel. `start`, `stop`, `delete` and `resolve` on a claimed name
 //!   fail at once with `MachineBusy`, and `status` and `list` report the claim's state.
@@ -209,9 +209,9 @@ pub(super) struct Machines {
     ///
     /// One lock covers every name. Almost every use is a single hash operation (measured at 9
     /// to 40 ns) against about 20 µs for a whole request under load, so requests do not queue
-    /// on this lock. The exception is `close`, which reads the directory and each record in it
-    /// under the lock, once per shutdown request. Shard it by name if profiling ever shows
-    /// contention.
+    /// on this lock. The exception is an unforced `close`, which reads the directory and each
+    /// record in it under the lock, once per shutdown request. Shard it by name if profiling
+    /// ever shows contention.
     inflight: Mutex<Claims>,
 
     /// The lock on `daemon.pid` that `instance::claim` took, which keeps every other daemon out
@@ -408,6 +408,9 @@ impl Machines {
     /// stopped the same way, and the marker stays as it is: it holds no spec to write back, and
     /// `mchn delete` clears it. `stop` never asks the engine for the machine's state:
     /// `MachineBusy` comes from the claim alone.
+    ///
+    /// The marker is read once. The claim keeps every other operation off it, so the kind, the
+    /// power and the record written back `off` all come from that read.
     pub(super) async fn stop<E: Engine>(&self, name: String) -> Result<MachineStop> {
         // Validate before claiming, so an invalid name never enters the in-flight map.
         let marker = machine_marker(&self.dir, &name)?;
@@ -430,14 +433,15 @@ impl Machines {
                 return Ok(MachineStop::NotRunning);
             }
 
+            // The one read of the marker: the kind, the power, and the record `power_off`
+            // writes back all come from it.
+            let record = read_marker(&marker);
+
             // A record that cannot be read gives no kind, so its machine is powered off with
             // its disk kept, the choice that loses nothing.
-            let ephemeral = read_marker(&marker)
-                .ok()
-                .flatten()
-                .is_some_and(|stored| stored.spec.ephemeral);
+            let ephemeral = matches!(&record, Ok(Some(stored)) if stored.spec.ephemeral);
 
-            if !ephemeral && is_stopped_record(&marker) {
+            if !ephemeral && is_stopped_record(&record) {
                 // The record says `off`: the engine confirmed this machine stopped, so there is
                 // nothing to stop and no one to tell, and the engine is not asked.
                 return Ok(MachineStop::NotRunning);
@@ -459,7 +463,7 @@ impl Machines {
                 return Ok(MachineStop::Deleted);
             }
 
-            if power_off(&machine, &marker, &egress, &name)? {
+            if power_off(&machine, &marker, record, &egress, &name)? {
                 Ok(MachineStop::Stopped)
             } else {
                 Ok(MachineStop::NotRunning)
@@ -639,13 +643,15 @@ impl Machines {
         Ok(rows)
     }
 
-    /// Counts the machines, and closes admission when the shutdown may go ahead.
+    /// Closes admission when the shutdown may go ahead, and returns how many machines stand in
+    /// its way.
     ///
-    /// The count is the union of the names in flight and the names whose record does not say
-    /// that the machine is stopped (`is_stopped_record`): a boot that has not written its
-    /// marker yet counts, a name with both counts once, and an empty or unreadable record
-    /// counts, since its machine may be running. A stopped machine runs nothing, so it does not
-    /// count.
+    /// With `force`, none does: the shutdown goes ahead whatever runs, so nothing is counted
+    /// and no record is read. Without it, the count is the union of the names in flight and the
+    /// names whose record does not say that the machine is stopped (`is_stopped_record`): a
+    /// boot that has not written its marker yet counts, a name with both counts once, and an
+    /// empty or unreadable record counts, since its machine may be running. A stopped machine
+    /// runs nothing, so it does not count.
     ///
     /// - `force`, or nothing to count: sets `closed`, so every later `claim` fails with
     ///   `DaemonStopping`. The caller shuts the daemon down.
@@ -654,9 +660,17 @@ impl Machines {
     ///
     /// Counting and deciding happen under the lock `claim` takes, so no claim can slip in
     /// between them: a shutdown that counted no machines never closes on a boot that started
-    /// after the count. `closed` is never cleared, so calling `close` again is harmless.
+    /// after the count. An unforced close that returns zero therefore leaves no machine on and
+    /// none able to start, so the teardown that follows has none to stop. `closed` is never
+    /// cleared, so calling `close` again is harmless.
     pub(super) fn close(&self, force: bool) -> Result<usize> {
         let mut inflight = claims(&self.inflight);
+
+        // A forced shutdown goes ahead whatever runs: nothing to count, and no record to read.
+        if force {
+            inflight.closed = true;
+            return Ok(0);
+        }
 
         // The directory and its records are read under the lock, so the count sees the same
         // claims as the decision below. A `HashSet` counts a name with both a record and a claim
@@ -664,12 +678,12 @@ impl Machines {
         let mut machines: HashSet<String> = self
             .names()?
             .into_iter()
-            .filter(|name| !is_stopped_record(&self.dir.join(name)))
+            .filter(|name| !is_stopped_record(&read_marker(&self.dir.join(name))))
             .collect();
         machines.extend(inflight.names.keys().cloned());
         let count = machines.len();
 
-        if force || count == 0 {
+        if count == 0 {
             inflight.closed = true;
             drop(inflight); // unlock before the log, so it does not block other requests
         }
@@ -689,6 +703,9 @@ impl Machines {
     /// Every other machine is announced and powered off, or deleted when it is ephemeral, as
     /// `stop` does, all in parallel, and one deadline, `timeout` from the start of the wait,
     /// bounds them all.
+    ///
+    /// Each marker is read once: the skip, the kind, and the record `power_off` writes back all
+    /// come from that read.
     ///
     /// Returns each name with its outcome, in no particular order:
     ///
@@ -734,9 +751,11 @@ impl Machines {
             }
 
             let marker = self.dir.join(&name);
-            // A stopped machine runs nothing: no engine call, and no outcome to report. Read on
-            // the runtime thread, as `close` reads every record.
-            if is_stopped_record(&marker) {
+            // The one read of the marker, on the runtime thread, as `close` reads every record:
+            // the skip below, the kind, and the record `power_off` writes back all come from it.
+            let record = read_marker(&marker);
+            // A stopped machine runs nothing: no engine call, and no outcome to report.
+            if is_stopped_record(&record) {
                 continue;
             }
 
@@ -751,11 +770,8 @@ impl Machines {
                 move || -> Result<MachineStop> {
                     // Named so the clone lives until the closure ends, as in `start`.
                     let _lock = lock;
-                    // The kind, read as in `stop`: an unreadable record counts as durable.
-                    let ephemeral = read_marker(&marker)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|stored| stored.spec.ephemeral);
+                    // The kind, as in `stop`: an unreadable record counts as durable.
+                    let ephemeral = matches!(&record, Ok(Some(stored)) if stored.spec.ephemeral);
                     let machine = E::Machine::attach(&name)?;
                     // Announced as in `stop`, with the daemon's reason.
                     drop(machine.exec(
@@ -769,7 +785,7 @@ impl Machines {
                         return Ok(MachineStop::Deleted);
                     }
 
-                    power_off(&machine, &marker, &egress, &name)?;
+                    power_off(&machine, &marker, record, &egress, &name)?;
                     Ok(MachineStop::Stopped)
                 }
             });
@@ -832,7 +848,7 @@ impl Machines {
         if !marker_exists(&marker)? {
             return Err(Error::MachineNotFound { name });
         }
-        if is_stopped_record(&marker) {
+        if is_stopped_record(&read_marker(&marker)) {
             return Err(Error::MachineStopped { name });
         }
 
@@ -1223,16 +1239,21 @@ fn destroy<M: Machine>(
 /// the engine reported `MachineNotFound`: the one confirmation that a machine is gone, which
 /// makes the marker stale, so it is removed with its token, as in `destroy`.
 ///
-/// - A marker that is empty or does not parse stays as it is once the machine is off: it holds
-///   no spec to write back.
+/// `record` is what the caller read from the marker before the stop, as `read_marker` returned
+/// it. The caller's claim, or the closed admission at the teardown, keeps every other operation
+/// off the marker meanwhile, so it is never read again here.
+///
+/// - A record that is empty or does not parse leaves its marker as it is once the machine is
+///   off: it holds no spec to write back.
 /// - Any other engine error returns before the token or the marker is touched: the machine may
 ///   still run, and the marker, still `on`, is how a later `stop` finds it.
-/// - A marker that cannot be read or rewritten returns that error, with the machine off and
-///   its token retired. The marker still says `on`, so a later `stop` asks the engine again,
-///   which answers `Ok` for a machine already stopped, and rewrites it.
+/// - A record that could not be read, or a marker that cannot be rewritten, returns that error,
+///   with the machine off and its token retired. The marker still says `on`, so a later `stop`
+///   asks the engine again, which answers `Ok` for a machine already stopped, and rewrites it.
 fn power_off<M: Machine>(
     machine: &M,
     marker: &Path,
+    record: Result<Option<Marker>>,
     egress: &egress::State,
     name: &str,
 ) -> Result<bool> {
@@ -1245,7 +1266,7 @@ fn power_off<M: Machine>(
     egress.retire(name);
 
     if powered_off {
-        let record = match read_marker(marker) {
+        let record = match record {
             Ok(Some(record)) => record,
             // The machine is off; the marker holds no spec to write back, so it stays.
             Ok(None) | Err(Error::ConfigDeserialization { .. }) => return Ok(true),
@@ -1385,15 +1406,18 @@ pub(super) fn read_marker(path: &Path) -> Result<Option<Marker>> {
     Ok(Some(marker))
 }
 
-/// Whether the record at `path` says that its machine is stopped: `true` only for a record
-/// that reads and holds `power = "off"`.
+/// Whether `record`, as `read_marker` returned it, says that its machine is stopped: `true`
+/// only for a record that was read and holds `power = "off"`.
 ///
 /// Every other record answers `false`, since its machine may be running: an empty one, one that
 /// does not parse, a record without `power` among them, and one that cannot be read. A missing
 /// record answers `false` too.
-pub(super) fn is_stopped_record(path: &Path) -> bool {
+///
+/// It judges a record its caller holds, so an operation that needs more of the record than its
+/// power still reads the marker once.
+pub(super) fn is_stopped_record(record: &Result<Option<Marker>>) -> bool {
     matches!(
-        read_marker(path),
+        record,
         Ok(Some(Marker {
             power: Power::Off,
             ..
@@ -1757,6 +1781,17 @@ cpus = 1
             machines.claim("a", State::Starting),
             Err(Error::DaemonStopping)
         ));
+    }
+
+    #[test]
+    fn a_forced_close_counts_no_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let machines = registry(dir.path());
+        // An empty record: its machine may be running, so an unforced close counts it.
+        fs::write(machines.dir.join("a"), "").unwrap();
+
+        // A forced shutdown goes ahead whatever runs, so it reads no record and counts nothing.
+        assert_eq!(machines.close(true).unwrap(), 0);
     }
 
     #[test]

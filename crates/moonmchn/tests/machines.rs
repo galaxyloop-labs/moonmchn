@@ -1620,6 +1620,39 @@ fn a_mutation_after_shutdown_is_refused() {
 }
 
 #[test]
+fn an_unforced_shutdown_reads_no_record_again() {
+    let (dir, _client, daemon) = daemon_with_thread();
+    let socket = dir.path().join("daemon.sock");
+    // `held` connects first, so the daemon accepts it before the shutdown ends the accept loop,
+    // and waits for its request before tearing down.
+    let mut held = UnixStream::connect(&socket).unwrap();
+    let mut asking = UnixStream::connect(&socket).unwrap();
+
+    // Accepted: the request counted the records, and found no machine.
+    let shutdown = Request::Shutdown { force: false };
+    writeln!(asking, "{}", serde_json::to_string(&shutdown).unwrap()).unwrap();
+    let mut reply = String::new();
+    BufReader::new(&asking).read_line(&mut reply).unwrap();
+    assert_eq!(reply, "{\"done\":null}\n");
+
+    // With their directory gone, a teardown that looked for the records again would log
+    // `failed to list machines`.
+    fs::remove_dir(dir.path().join("machines")).unwrap();
+
+    // `held` sends its request, and the teardown goes on.
+    let status = Request::Status {};
+    writeln!(held, "{}", serde_json::to_string(&status).unwrap()).unwrap();
+    let mut reply = String::new();
+    BufReader::new(&held).read_line(&mut reply).unwrap();
+
+    let (result, out) = daemon.join().unwrap();
+    result.unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(!out.contains("failed to list machines"), "{out}");
+    assert!(out.ends_with("\nstopped\n"), "{out}");
+}
+
+#[test]
 fn a_client_that_never_reads_its_reply_does_not_block_shutdown() {
     let (dir, client, daemon) = daemon_with_thread();
     // The name is invalid, and the error message echoes it, so the reply is about 60 KB. A

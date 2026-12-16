@@ -115,11 +115,13 @@ impl State {
             let Ok(path) = machine_marker(&dir, &name) else {
                 continue;
             };
-            if is_stopped_record(&path) {
+            // The one read of the marker: the skip and the token both come from it.
+            let record = read_marker(&path);
+            if is_stopped_record(&record) {
                 continue;
             }
             keeps_port = true;
-            if let Ok(Some(marker)) = read_marker(&path) {
+            if let Ok(Some(marker)) = record {
                 entries.insert(
                     name,
                     Entry {
