@@ -35,6 +35,21 @@ static BINDINGS: Mutex<Vec<(String, EgressEndpoint)>> = Mutex::new(Vec::new());
 /// run in parallel, so a test that reads it uses a machine name no other test uses.
 static CALLS: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new());
 
+/// The egress tokens of the `slow` boots a test has released. The fake holds a boot of `slow`
+/// until its token is here. The tests run in parallel and share the name, so a token, which each
+/// boot mints for itself, tells their boots apart.
+static RELEASED_BOOTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Lets the boot of `slow` that holds `token` finish.
+pub fn release_boot(token: &str) {
+    RELEASED_BOOTS.lock().unwrap().push(token.to_string());
+}
+
+/// Whether a test has released the boot of `slow` that holds `token`.
+fn boot_released(token: &str) -> bool {
+    RELEASED_BOOTS.lock().unwrap().iter().any(|t| t == token)
+}
+
 /// Whether the fake resolves `ghcr.io/org/slow:latest`. Until a test opens it, a new machine
 /// with that image holds its claim with no record, however slow the runner.
 pub static SLOW_IMAGE_OPEN: AtomicBool = AtomicBool::new(false);
@@ -176,8 +191,11 @@ impl Machine for FakeMachine {
                 boot: "boom".to_string(),
                 cleanup: "stuck".to_string(),
             }),
+            // Held until a test releases this boot's token, after the daemon wrote the marker.
             "slow" => {
-                thread::sleep(Duration::from_millis(200));
+                while !boot_released(&egress.token) {
+                    thread::sleep(Duration::from_millis(10));
+                }
                 Self::attach(name)
             }
             _ => Self::attach(name),

@@ -400,10 +400,7 @@ fn a_boot_failure_leaves_nothing_behind() {
 #[test]
 fn concurrent_operations_on_one_name_are_refused() {
     let (dir, client) = daemon();
-    let other = Client::new(dir.path().to_path_buf());
-    let boot = thread::spawn(move || other.machine_start("slow", spec()));
-    // The fake boots `slow` in 200 ms, so 50 ms in, the boot is still in flight.
-    thread::sleep(Duration::from_millis(50));
+    let boot = SlowBoot::start(dir.path(), &client);
 
     let report = client.machine_status("slow").unwrap();
     assert_eq!(report.status.state, State::Starting);
@@ -414,7 +411,7 @@ fn concurrent_operations_on_one_name_are_refused() {
         "machine slow is starting"
     );
 
-    let started = boot.join().unwrap().unwrap();
+    let started = boot.finish().unwrap();
     assert_eq!(started, MachineStart::Started(running("slow")));
 }
 
@@ -941,14 +938,23 @@ fn a_departed_client_does_not_corrupt_the_record() {
         spec: spec(),
     };
 
-    // Hang up right after the request, long before the fake's 200 ms boot ends.
+    // Hang up once the boot is in flight, and let it end after that.
     let mut stream = UnixStream::connect(dir.path().join("daemon.sock")).unwrap();
     writeln!(stream, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+    let boot = SlowBoot::seen(dir.path(), &client);
     drop(stream);
-    thread::sleep(Duration::from_millis(300));
+    boot.release();
 
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        let status = client.machine_status("slow").unwrap();
+        if status.status.state != State::Starting || Instant::now() > deadline {
+            break status;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
     assert_eq!(
-        client.machine_status("slow").unwrap(),
+        status,
         MachineStatus {
             status: running("slow"),
             marker: Some(pinned()),
@@ -1076,17 +1082,14 @@ fn a_failed_announcement_does_not_block_the_stop() {
 #[test]
 fn stop_during_a_boot_is_refused() {
     let (dir, client) = daemon();
-    let other = Client::new(dir.path().to_path_buf());
-    let boot = thread::spawn(move || other.machine_start("slow", spec()));
-    // The fake boots `slow` in 200 ms, so 50 ms in, the boot is still in flight.
-    thread::sleep(Duration::from_millis(50));
+    let boot = SlowBoot::start(dir.path(), &client);
 
     assert_eq!(
         error_message(client.machine_stop("slow")),
         "machine slow is starting"
     );
 
-    let started = boot.join().unwrap().unwrap();
+    let started = boot.finish().unwrap();
     assert_eq!(started, MachineStart::Started(running("slow")));
     assert_eq!(client.machine_stop("slow").unwrap(), MachineStop::Stopped);
 }
@@ -1225,10 +1228,7 @@ fn a_failed_delete_keeps_the_record() {
 #[test]
 fn delete_during_a_boot_is_refused() {
     let (dir, client) = daemon();
-    let other = Client::new(dir.path().to_path_buf());
-    let boot = thread::spawn(move || other.machine_start("slow", spec()));
-    // The fake boots `slow` in 200 ms, so 50 ms in, the boot is still in flight.
-    thread::sleep(Duration::from_millis(50));
+    let boot = SlowBoot::start(dir.path(), &client);
 
     // Forced, so the engine is never asked: only the claim can refuse it.
     assert_eq!(
@@ -1236,7 +1236,7 @@ fn delete_during_a_boot_is_refused() {
         "machine slow is starting"
     );
 
-    let started = boot.join().unwrap().unwrap();
+    let started = boot.finish().unwrap();
     assert_eq!(started, MachineStart::Started(running("slow")));
 }
 
@@ -1287,10 +1287,7 @@ fn list_reports_in_flight_dead_and_unknown_machines() {
     for name in ["dead", "flaky", "frozen", "ghost"] {
         write_marker(dir.path(), name);
     }
-    let other = Client::new(dir.path().to_path_buf());
-    let boot = thread::spawn(move || other.machine_start("slow", spec()));
-    // The fake boots `slow` in 200 ms, so 50 ms in, the boot is still in flight.
-    thread::sleep(Duration::from_millis(50));
+    let boot = SlowBoot::start(dir.path(), &client);
 
     let list = client.machine_list().unwrap();
 
@@ -1315,7 +1312,7 @@ fn list_reports_in_flight_dead_and_unknown_machines() {
         ]
     );
 
-    let started = boot.join().unwrap().unwrap();
+    let started = boot.finish().unwrap();
     assert_eq!(started, MachineStart::Started(running("slow")));
 }
 
@@ -1408,17 +1405,14 @@ fn resolve_of_an_unknown_machine_fails() {
 #[test]
 fn resolve_during_a_boot_is_refused() {
     let (dir, client) = daemon();
-    let other = Client::new(dir.path().to_path_buf());
-    let boot = thread::spawn(move || other.machine_start("slow", spec()));
-    // The fake boots `slow` in 200 ms, so 50 ms in, the boot is still in flight.
-    thread::sleep(Duration::from_millis(50));
+    let boot = SlowBoot::start(dir.path(), &client);
 
     assert_eq!(
         error_message(client.machine_resolve("slow")),
         "machine slow is starting"
     );
 
-    let started = boot.join().unwrap().unwrap();
+    let started = boot.finish().unwrap();
     assert_eq!(started, MachineStart::Started(running("slow")));
     client.machine_resolve("slow").unwrap();
 }
@@ -1535,17 +1529,14 @@ fn shutdown_is_refused_while_machines_run() {
 #[test]
 fn shutdown_is_refused_while_a_boot_is_in_flight() {
     let (dir, client) = daemon();
-    let other = Client::new(dir.path().to_path_buf());
-    let boot = thread::spawn(move || other.machine_start("slow", spec()));
-    // The fake boots `slow` in 200 ms, so 50 ms in, the boot is still in flight.
-    thread::sleep(Duration::from_millis(50));
+    let boot = SlowBoot::start(dir.path(), &client);
 
     assert_eq!(
         error_message(client.shutdown(false)),
         "1 running machine(s); pass `--force` to stop them"
     );
 
-    let started = boot.join().unwrap().unwrap();
+    let started = boot.finish().unwrap();
     assert_eq!(started, MachineStart::Started(running("slow")));
 }
 
@@ -1643,16 +1634,15 @@ fn forced_shutdown_announces_the_daemon_stop() {
 #[test]
 fn forced_shutdown_waits_for_a_boot_in_flight() {
     let (dir, client, daemon) = daemon_with_thread();
-    let other = Client::new(dir.path().to_path_buf());
-    let boot = thread::spawn(move || other.machine_start("slow", spec()));
-    // The fake boots `slow` in 200 ms, so 50 ms in, the boot is claimed before the shutdown
-    // closes admission.
-    thread::sleep(Duration::from_millis(50));
+    // In flight, the boot holds its claim before the shutdown closes admission.
+    let boot = SlowBoot::start(dir.path(), &client);
 
-    client.shutdown(true).unwrap();
+    // The daemon replies once admission is closed, and then waits for the boot, which stays held
+    // until `finish` lets it go.
+    force_shutdown(dir.path());
 
     // The daemon let the boot finish and reply before tearing the machine down.
-    let started = boot.join().unwrap().unwrap();
+    let started = boot.finish().unwrap();
     assert_eq!(started, MachineStart::Started(running("slow")));
     let (result, out) = daemon.join().unwrap();
     result.unwrap();
@@ -2008,6 +1998,58 @@ fn running(name: &str) -> Status {
         name: name.to_string(),
         state: State::Running,
         pid: Some(1),
+    }
+}
+
+/// A boot of `slow` that the fake holds in flight until the test lets it go: its token is the
+/// one in the boot's record, which the daemon writes under its claim, right before the engine
+/// call. Dropping the boot lets it go too, so a failed assertion leaves no boot held, and the
+/// daemon's shutdown does not wait for it.
+struct SlowBoot {
+    token: String,
+    /// The client's thread, when the test started the boot itself.
+    thread: Option<thread::JoinHandle<Result<MachineStart>>>,
+}
+
+impl SlowBoot {
+    /// Starts `slow` on a thread of its own, and returns once its boot is in flight.
+    fn start(dir: &Path, client: &Client) -> Self {
+        let other = Client::new(dir.to_path_buf());
+        let thread = thread::spawn(move || other.machine_start("slow", spec()));
+        let mut boot = Self::seen(dir, client);
+        boot.thread = Some(thread);
+        boot
+    }
+
+    /// Returns once a boot of `slow`, which another client started, is in flight: the daemon
+    /// holds its name and has written its record. A `status` that finds the record proves it.
+    fn seen(dir: &Path, client: &Client) -> Self {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(client.machine_status("slow"), Ok(report) if report.marker.is_some()) {
+            assert!(Instant::now() < deadline, "the boot never wrote its record");
+            thread::sleep(Duration::from_millis(10));
+        }
+        Self {
+            token: common::token_in(dir, "slow"),
+            thread: None,
+        }
+    }
+
+    /// Lets the boot go.
+    fn release(&self) {
+        common::release_boot(&self.token);
+    }
+
+    /// Lets the boot go, and returns what the client that started it received.
+    fn finish(mut self) -> Result<MachineStart> {
+        self.release();
+        self.thread.take().unwrap().join().unwrap()
+    }
+}
+
+impl Drop for SlowBoot {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
