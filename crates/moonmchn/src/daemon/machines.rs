@@ -195,6 +195,21 @@ pub(super) struct MarkerEgress {
     pub(super) token: egress::Token,
 }
 
+impl Marker {
+    /// A record that says `on`, holding `spec` and a token minted for the boot it records.
+    ///
+    /// Fails with `TokenMint` when the operating system's random source fails.
+    fn mint(spec: machine::Spec) -> Result<Self> {
+        Ok(Self {
+            power: Power::On,
+            egress: MarkerEgress {
+                token: egress::Token::mint()?,
+            },
+            spec,
+        })
+    }
+}
+
 /// A registry for machines.
 ///
 /// The daemon opens one at startup and shares it with every request handler through an
@@ -974,12 +989,7 @@ fn create<E: Engine>(
     egress: &egress::State,
 ) -> Result<MachineStart> {
     let spec = pin::<E>(spec)?;
-    let token = egress::Token::mint()?;
-    let minted = Marker {
-        power: Power::On,
-        egress: MarkerEgress { token },
-        spec,
-    };
+    let minted = Marker::mint(spec)?;
     write_marker(marker, &minted)?;
     let binding = egress.register(name, &minted);
     boot::<E>(name, marker, minted.spec, egress, &binding)
@@ -988,76 +998,29 @@ fn create<E: Engine>(
 /// Starts `name` when a marker exists: Moon MCHN already owns a machine under that name.
 ///
 /// The record decides first, then the image, then the engine, so a refusal the record alone
-/// decides never asks the engine:
+/// decides never asks the engine: `read_record`, `check_kind` and `check_image` run ahead of
+/// `attach`. Then the engine's state decides:
 ///
-/// - The record: an empty one, or one that does not parse, refuses the start with
-///   `MachineRecordUnreadable`.
-/// - The kind: a request whose `ephemeral` differs from the record's refuses the start, with
-///   `MachineIsDurable` for an ephemeral request and `MachineIsEphemeral` for a durable one,
-///   whatever the machine's state.
-/// - The image: a request that does not name the record's image refuses it with
-///   `MachineImageMismatch`, whatever the machine's state.
-/// - The engine: `Running`, `Starting` and `Paused` go to `reuse`, which compares the
-///   settings alone. `Stopping` refuses with `MachineBusy`, and `Unknown` with
-///   `MachineUnknown`.
-/// - `Stopped` and `Failed`, for an ephemeral machine: `destroy` deletes it, then `pin` and a
-///   new marker, as for a new machine, and `boot` starts one in its place. A one-off machine's
-///   disk is never booted twice. A failed delete returns with the marker kept, as in `delete`.
-/// - `Stopped` and `Failed`, for a durable machine: it boots with its disk. The next spec takes the record's
-///   image, its digest included, and the request's settings; nothing pins the image again.
-///   `Machine::update` moves the engine to those settings, and its error returns with the
-///   engine and the record as they were. Then a new token is minted, the record is rewritten
-///   `on` with that token and the next spec, the token is registered, and `Machine::power_on`
-///   boots the machine. When `power_on` fails, `Machine::stop` follows: once it succeeds, the
-///   token is retired and the record rewritten `off`; when it fails too, the machine may be
-///   running, so the token and the record stay `on`. The error is `power_on`'s either way.
-/// - A machine the engine reported `Failed` wraps the error of `update` or `power_on` in
-///   `MachineFailed`, which names `mchn delete`: a machine the engine no longer holds fails in
-///   `update`, ahead of the boot.
+/// - `Running`, `Starting` and `Paused` go to `reuse`, which compares the settings alone.
+/// - `Stopping` refuses with `MachineBusy`, and `Unknown` with `MachineUnknown`.
+/// - `Stopped` and `Failed`, for an ephemeral machine: `destroy` deletes it, then `create`
+///   pins its image and writes a new marker, as for a new machine, and boots one in its place.
+///   A one-off machine's disk is never booted twice. A failed delete returns with the marker
+///   kept, as in `delete`.
+/// - `Stopped` and `Failed`, for a durable machine: `restart` boots it with its disk.
 ///
 /// For a durable machine, no way out removes the marker or deletes the machine: `mchn delete`
-/// alone does. Errors from
-/// the engine return at once with the marker kept: failing to inspect a machine is no evidence
-/// that it is gone.
+/// alone does. Errors from the engine return at once with the marker kept: failing to inspect
+/// a machine is no evidence that it is gone.
 fn start_existing<E: Engine>(
     name: &str,
     marker: &Path,
     spec: machine::Spec,
     egress: &egress::State,
 ) -> Result<MachineStart> {
-    let record = match read_marker(marker) {
-        Ok(Some(record)) => record,
-        Ok(None) | Err(Error::ConfigDeserialization { .. }) => {
-            return Err(Error::MachineRecordUnreadable {
-                name: name.to_string(),
-            });
-        }
-        Err(e) => return Err(e),
-    };
-
-    // The kind is fixed at the first start: a request of the other kind is a mistake, and
-    // honoring it would either delete a machine the user keeps or keep one they meant to drop.
-    match (record.spec.ephemeral, spec.ephemeral) {
-        (false, true) => {
-            return Err(Error::MachineIsDurable {
-                name: name.to_string(),
-            });
-        }
-        (true, false) => {
-            return Err(Error::MachineIsEphemeral {
-                name: name.to_string(),
-            });
-        }
-        _ => {}
-    }
-
-    if !record.spec.names_the_image_of(&spec) {
-        return Err(Error::MachineImageMismatch {
-            name: name.to_string(),
-            image: record.spec.image.name.to_string(),
-            requested: spec.image.pinned(),
-        });
-    }
+    let record = read_record(name, marker)?;
+    check_kind(name, &record.spec, &spec)?;
+    check_image(name, &record.spec, &spec)?;
 
     let machine = E::Machine::attach(name)?;
     let status = machine.status()?;
@@ -1075,49 +1038,122 @@ fn start_existing<E: Engine>(
             name: name.to_string(),
             state: status.state,
         }),
-        // The machine is down: it boots again with its disk, the record's image and the
-        // request's settings. `update` runs first, so its refusal leaves the engine and the
-        // record as they were; the record turns `on` before the token is registered, so the
-        // token answers only once the record holds it.
-        State::Failed | State::Stopped => {
-            // A one-off machine's disk is never booted twice: delete it, and create a new one
-            // in its place, its image pinned again. A failed delete returns with the marker
-            // kept, as in `delete`.
-            if record.spec.ephemeral {
-                destroy(machine, marker, egress, name)?;
-                return create::<E>(name, marker, spec, egress);
-            }
-
-            let failed = status.state == State::Failed;
-
-            let next = machine::Spec {
-                image: record.spec.image.clone(),
-                ..spec
-            };
-
-            machine
-                .update(&record.spec, &next)
-                .map_err(|e| wrap_failed(failed, name, e))?;
-
-            let token = egress::Token::mint()?;
-            let minted = Marker {
-                power: Power::On,
-                egress: MarkerEgress { token },
-                spec: next,
-            };
-            rewrite_marker(marker, &minted)?;
-            let binding = egress.register(name, &minted);
-            power_on_or_stop(&machine, name, marker, minted, &binding, egress)
-                .map_err(|e| wrap_failed(failed, name, e))?;
-
-            Ok(MachineStart::Started(machine.status()?))
+        // A one-off machine's disk is never booted twice: delete it, and create a new one in
+        // its place, its image pinned again. A failed delete returns with the marker kept, as
+        // in `delete`.
+        State::Failed | State::Stopped if record.spec.ephemeral => {
+            destroy(machine, marker, egress, name)?;
+            create::<E>(name, marker, spec, egress)
         }
+        // The machine is down: it boots again with its disk.
+        State::Failed | State::Stopped => restart(
+            &machine,
+            status.state,
+            name,
+            marker,
+            &record.spec,
+            spec,
+            egress,
+        ),
         // The engine gave no usable answer. Acting on it could destroy a healthy machine, so
         // refuse and leave the choice to the user: retry, or `delete` to discard the machine.
         State::Unknown => Err(Error::MachineUnknown {
             name: name.to_string(),
         }),
     }
+}
+
+/// Reads the record of `name`, a machine whose marker exists, for `start_existing`.
+///
+/// A record that is empty or does not parse refuses the start with `MachineRecordUnreadable`,
+/// which names `mchn delete`: it holds no spec to compare the request with, nor one to boot.
+/// Any other error, such as a file that cannot be read, returns as it is.
+fn read_record(name: &str, marker: &Path) -> Result<Marker> {
+    match read_marker(marker) {
+        Ok(Some(record)) => Ok(record),
+        Ok(None) | Err(Error::ConfigDeserialization { .. }) => {
+            Err(Error::MachineRecordUnreadable {
+                name: name.to_string(),
+            })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Refuses a request of the other kind than `stored`, the record of `name`, whatever the
+/// machine's state: `MachineIsDurable` for an ephemeral request on a durable machine, and
+/// `MachineIsEphemeral` the other way round.
+///
+/// The kind is fixed at the first start: a request of the other kind is a mistake, and
+/// honoring it would either delete a machine the user keeps or keep one they meant to drop.
+fn check_kind(name: &str, stored: &machine::Spec, spec: &machine::Spec) -> Result<()> {
+    match (stored.ephemeral, spec.ephemeral) {
+        (false, true) => Err(Error::MachineIsDurable {
+            name: name.to_string(),
+        }),
+        (true, false) => Err(Error::MachineIsEphemeral {
+            name: name.to_string(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses a request that does not name the image `stored`, the record of `name`, holds, with
+/// `MachineImageMismatch`, whatever the machine's state. `Spec::names_the_image_of` compares
+/// the two without resolving anything.
+fn check_image(name: &str, stored: &machine::Spec, spec: &machine::Spec) -> Result<()> {
+    if !stored.names_the_image_of(spec) {
+        return Err(Error::MachineImageMismatch {
+            name: name.to_string(),
+            image: stored.image.name.to_string(),
+            requested: spec.image.pinned(),
+        });
+    }
+
+    Ok(())
+}
+
+/// Boots `machine`, a durable machine the engine reports `Stopped` or `Failed` (`state`), with
+/// its disk, the image of `stored`, its record, and the settings of `spec`, the request.
+///
+/// The next spec takes the record's image, its digest included, and the request's settings;
+/// nothing pins the image again. `Machine::update` moves the engine to those settings first,
+/// so its error returns with the engine and the record as they were. Then a new token is
+/// minted, the record is rewritten `on` with that token and the next spec, and the token is
+/// registered, so it answers only once the record holds it. `Machine::power_on` boots the
+/// machine. When `power_on` fails, `Machine::stop` follows: once it succeeds, the token is
+/// retired and the record rewritten `off`; when it fails too, the machine may be running, so
+/// the token and the record stay `on`. The error is `power_on`'s either way.
+///
+/// A machine the engine reported `Failed` wraps the error of `update` or `power_on` in
+/// `MachineFailed`, which names `mchn delete`: a machine the engine no longer holds fails in
+/// `update`, ahead of the boot. Every other error returns as it is.
+fn restart<M: Machine>(
+    machine: &M,
+    state: State,
+    name: &str,
+    marker: &Path,
+    stored: &machine::Spec,
+    spec: machine::Spec,
+    egress: &egress::State,
+) -> Result<MachineStart> {
+    let failed = state == State::Failed;
+    let next = machine::Spec {
+        image: stored.image.clone(),
+        ..spec
+    };
+
+    machine
+        .update(stored, &next)
+        .map_err(|e| wrap_failed(failed, name, e))?;
+
+    let minted = Marker::mint(next)?;
+    rewrite_marker(marker, &minted)?;
+    let binding = egress.register(name, &minted);
+    power_on_or_stop(machine, name, marker, minted, &binding, egress)
+        .map_err(|e| wrap_failed(failed, name, e))?;
+
+    Ok(MachineStart::Started(machine.status()?))
 }
 
 /// Wraps `error` in `MachineFailed` when the engine reported `name` as `Failed`, so the
@@ -1133,7 +1169,7 @@ fn wrap_failed(failed: bool, name: &str, error: Error) -> Error {
     }
 }
 
-/// Boots `machine` under `minted`, the record `start_existing` just rewrote `on`, its token
+/// Boots `machine` under `minted`, the record `restart` just rewrote `on`, its token
 /// registered as `binding`.
 ///
 /// When `power_on` fails, `Machine::stop` follows. A machine that stopped is off: its token
@@ -1334,8 +1370,8 @@ fn write_marker(path: &Path, marker: &Marker) -> Result<()> {
 /// - Creates the file with mode `0o600` (`MACHINE_RECORD_FILE_MODE`), as `write_marker` does.
 ///   The directory is not flushed, as there.
 ///
-/// `start_existing` and `power_off` call it under the name's claim, so no other operation writes
-/// or removes the record meanwhile.
+/// `restart`, `power_on_or_stop` and `power_off` call it under the name's claim, so no other
+/// operation writes or removes the record meanwhile.
 fn rewrite_marker(path: &Path, marker: &Marker) -> Result<()> {
     prepare_marker(path, marker)?
         .persist(path)
