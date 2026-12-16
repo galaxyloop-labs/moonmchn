@@ -1283,6 +1283,37 @@ fn list_reports_in_flight_dead_and_unknown_machines() {
 }
 
 #[test]
+fn list_reports_a_boot_with_no_record_yet() {
+    let (dir, client) = daemon();
+    let other = Client::new(dir.path().to_path_buf());
+    let slow = Spec {
+        image: Image::parse("ghcr.io/org/slow:latest").unwrap().into(),
+        ..spec()
+    };
+    let boot = thread::spawn(move || other.machine_start("pinning", slow));
+    // The fake resolves the image in 200 ms, and a new machine's record waits for its pin, so
+    // 50 ms in, the boot holds its claim with no record yet.
+    thread::sleep(Duration::from_millis(50));
+
+    let list = client.machine_list().unwrap();
+
+    assert_eq!(
+        list,
+        vec![MachineStatus {
+            status: Status {
+                name: "pinning".to_string(),
+                state: State::Starting,
+                pid: None,
+            },
+            marker: None,
+        }]
+    );
+
+    let started = boot.join().unwrap().unwrap();
+    assert_eq!(started, MachineStart::Started(running("pinning")));
+}
+
+#[test]
 fn a_record_that_does_not_parse_is_still_listed() {
     let (dir, client) = daemon();
     write_marker(dir.path(), "garbled-list");

@@ -566,76 +566,15 @@ impl Machines {
     /// `list` takes no claim. Like `status`, it may observe other operations midway.
     pub(super) async fn list<E: Engine>(&self) -> Result<Vec<MachineStatus>> {
         // Copy the whole map in a statement of its own, so the lock is free again before any
-        // I/O, as in `status`. The copy serves twice below: for the in-flight rows, and to keep
-        // those names away from the engine.
+        // I/O, as in `status`.
         let inflight = claims(&self.inflight).names.clone();
 
-        // A name in flight needs no engine call: its claim says what is happening to it. Its
-        // record still needs reading, for the spec, and that read blocks, so it runs on the
-        // pool like every other.
-        let reads: Vec<_> = inflight
-            .iter()
-            .map(|(name, &state)| {
-                let handle = task::spawn_blocking({
-                    let path = self.dir.join(name);
-                    move || stored_spec(&path)
-                });
-                (name.clone(), state, handle)
-            })
-            .collect();
+        // Every name with a marker or a claim, once: a boot claims its name before it writes
+        // its marker.
+        let mut names: HashSet<String> = self.names()?.into_iter().collect();
+        names.extend(inflight.keys().cloned());
 
-        // Query the engine about every other marker, and read its record in the same task.
-        // `collect` starts every task before the first `.await` below, so the reads and the
-        // queries run in parallel on the blocking pool, and the list takes about as long as
-        // the slowest machine.
-        //
-        // The task returns the engine's `Result` next to the spec, without `?`: a machine the
-        // engine fails to report keeps the spec its record holds.
-        //
-        // Each handle stays next to its name, because a task that panics still needs a row and
-        // its `JoinError` carries no name. That is also why these are `Vec`s of tuples: a
-        // `JoinSet` would hand back the same nameless error.
-        //
-        // ponytail: one blocking task per machine, and one engine query per machine not in
-        // flight; the ceiling is fleets of hundreds. Past that, add an engine call that reports
-        // every machine at once.
-        let queries: Vec<_> = self
-            .names()?
-            .into_iter()
-            .filter(|name| !inflight.contains_key(name))
-            .map(|name| {
-                let handle = task::spawn_blocking({
-                    let name = name.clone();
-                    let path = self.dir.join(&name);
-                    move || {
-                        let spec = stored_spec(&path);
-                        let status = E::Machine::attach(&name).and_then(|machine| machine.status());
-                        (status, spec)
-                    }
-                });
-                (name, handle)
-            })
-            .collect();
-
-        // Await the tasks in turn. The order costs nothing: they are all running already.
-        let mut rows = Vec::new();
-
-        for (name, state, handle) in reads {
-            rows.push(MachineStatus {
-                status: status_without_pid(name, state),
-                // A read that panicked leaves the row without its spec.
-                marker: handle.await.ok().flatten(),
-            });
-        }
-
-        for (name, handle) in queries {
-            let (status, marker) = match handle.await {
-                Ok((Ok(status), spec)) => (status, spec),
-                Ok((Err(_), spec)) => (status_without_pid(name, State::Unknown), spec),
-                Err(_) => (status_without_pid(name, State::Unknown), None),
-            };
-            rows.push(MachineStatus { status, marker });
-        }
+        let mut rows = self.rows::<E>(names, &inflight).await;
 
         // The rows come from the map and the directory, in no particular order.
         rows.sort_by(|a, b| a.status.name.cmp(&b.status.name));
@@ -733,7 +672,7 @@ impl Machines {
         // still vanish when its operation ends, which costs that machine its stop.
         let inflight = claims(&self.inflight).names.clone();
 
-        // Start every stop before awaiting any, each handle next to its name, as in `list`.
+        // Start every stop before awaiting any, each handle next to its name, as in `rows`.
         // `names` returns valid names only, so joining one to the directory stays inside it.
         let mut outcomes = Vec::new();
         let mut stops = Vec::new();
@@ -879,6 +818,50 @@ impl Machines {
         }
 
         Ok(names)
+    }
+
+    /// The rows of `list` for `names`, in no particular order: one task per name on the
+    /// blocking pool, which builds the row with `row`, a name in flight with its claim's state
+    /// from `inflight`.
+    ///
+    /// `collect` starts every task before the first `.await` below, so the reads and the
+    /// engine queries run in parallel, and the list takes about as long as the slowest machine.
+    ///
+    /// Each handle stays next to its name and claim, because a task that panics still needs a
+    /// row and its `JoinError` carries no name. That is also why this is a `Vec` of tuples: a
+    /// `JoinSet` would hand back the same nameless error. Such a row keeps the claim's state,
+    /// or `Unknown` for a name out of flight, with no pid and no spec.
+    async fn rows<E: Engine>(
+        &self,
+        names: HashSet<String>,
+        inflight: &HashMap<String, State>,
+    ) -> Vec<MachineStatus> {
+        // ponytail: one blocking task per machine, and one engine query per machine not in
+        // flight; the ceiling is fleets of hundreds. Past that, add an engine call that reports
+        // every machine at once.
+        let tasks: Vec<_> = names
+            .into_iter()
+            .map(|name| {
+                let claim = inflight.get(&name).copied();
+                let handle = task::spawn_blocking({
+                    let name = name.clone();
+                    let marker = self.dir.join(&name);
+                    move || row::<E>(name, claim, &marker)
+                });
+                (name, claim, handle)
+            })
+            .collect();
+
+        // Await the tasks in turn. The order costs nothing: they are all running already.
+        let mut rows = Vec::new();
+        for (name, claim, handle) in tasks {
+            rows.push(handle.await.unwrap_or_else(|_| MachineStatus {
+                status: status_without_pid(name, claim.unwrap_or(State::Unknown)),
+                marker: None,
+            }));
+        }
+
+        rows
     }
 
     /// Marks `name` in flight with `state` until the returned guard drops.
@@ -1294,6 +1277,29 @@ fn status_without_pid(name: String, state: State) -> machine::Status {
         name,
         state,
         pid: None,
+    }
+}
+
+/// One row of `list`: the state of `name`, and the spec its record at `marker` holds.
+///
+/// A name in flight takes its claim's state, `claim`, and the engine is not asked: the claim
+/// says what is happening to the machine. Any other name takes the engine's answer, through
+/// `attach` then `status`, and `Unknown` when the engine fails to report it. Either way the
+/// record is read for its spec, through `stored_spec`.
+///
+/// It reads a file and may ask the engine, so `rows` runs it on the blocking pool.
+fn row<E: Engine>(name: String, claim: Option<State>, marker: &Path) -> MachineStatus {
+    let spec = stored_spec(marker);
+    let status = match claim {
+        Some(state) => status_without_pid(name, state),
+        None => E::Machine::attach(&name)
+            .and_then(|machine| machine.status())
+            .unwrap_or_else(|_| status_without_pid(name, State::Unknown)),
+    };
+
+    MachineStatus {
+        status,
+        marker: spec,
     }
 }
 

@@ -46,6 +46,11 @@ impl Engine for FakeEngine {
                 image: image.to_string(),
                 message: "the fake registry has no such image".to_string(),
             }),
+            // Slow to resolve, so a new machine holds its claim with no record for 200 ms.
+            "ghcr.io/org/slow:latest" => {
+                thread::sleep(Duration::from_millis(200));
+                Digest::parse(&format!("sha256:{}", "f".repeat(64)))
+            }
             _ => Digest::parse(&format!("sha256:{}", "f".repeat(64))),
         }
     }

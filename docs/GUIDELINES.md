@@ -81,7 +81,7 @@ The daemon's async threads never block. Engine calls and file I/O go through `bl
 The closure must be `FnOnce() + Send + 'static`: it runs on another thread at any time, so it owns everything it uses. Write it as `move`, and clone beforehand whatever the caller still needs.
 
 - `start` and `stop` run their whole operation in one `blocking` call.
-- `list` spawns one query per machine to run them at once. Each `spawn_blocking` gets a block that clones the name for the closure and keeps the original for the `(name, handle)` pair.
+- `Machines::rows` spawns one task per machine to run them at once. Each `spawn_blocking` gets a block that clones the name for the closure and keeps the original for the `(name, claim, handle)` triple.
 
 ### Flatten the join error at one place
 
