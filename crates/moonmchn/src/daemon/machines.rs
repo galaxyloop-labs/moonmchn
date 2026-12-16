@@ -362,43 +362,25 @@ impl Machines {
         // claim, where no blocking call may run.
         validate_mounts(&spec)?;
 
-        // Claim the name for the whole operation: `_claim` lives until `start` returns,
-        // whichever way it returns.
-        //
-        // So this future must run to completion. Dropping it mid-boot, for example by wrapping
-        // the call in a timeout, would release the claim while the boot below keeps running:
-        // `spawn_blocking` work cannot be cancelled once it has started. The server's deadlines
-        // apply to reading the request and writing the reply only; the operation in between
-        // runs unbounded. At the teardown, the server waits for the operation up to
-        // `TEARDOWN_TIMEOUT` and then goes on without it. The future keeps running, so the
-        // claim stays and `stop_all` skips the name; the future drops only as the daemon exits.
-        let _claim = self.claim(&name, State::Starting)?;
+        self.with_claim(
+            name,
+            marker,
+            State::Starting,
+            move |name, marker, egress| {
+                // Real paths first, so a new record and a comparison with an existing one both hold
+                // what the engine stores. Apart from `validate_mounts`: `canonicalize` reads the
+                // filesystem, so it runs here, on the blocking pool, behind the claim.
+                let spec = resolve_mounts(spec)?;
 
-        // Keep the daemon's lock and its egress state alive until the worker ends.
-        let lock = Arc::clone(&self.lock);
-        let egress = Arc::clone(&self.egress);
+                // A marker exists, so Moon MCHN already owns a machine with this name.
+                if marker_exists(marker)? {
+                    return start_existing::<E>(name, marker, spec, egress);
+                }
 
-        // Engine calls and file I/O block, so the rest runs on the blocking pool, as in
-        // `status`.
-        blocking(move || {
-            // Named, so the closure captures the clone and holds the daemon's lock until it
-            // ends: this closure may still change the directory after the daemon gave up on it
-            // at the teardown.
-            let _lock = lock;
-
-            // Real paths first, so a new record and a comparison with an existing one both hold
-            // what the engine stores. Apart from `validate_mounts`: `canonicalize` reads the
-            // filesystem, so it runs here, on the blocking pool, behind the claim.
-            let spec = resolve_mounts(spec)?;
-
-            // A marker exists, so Moon MCHN already owns a machine with this name.
-            if marker_exists(&marker)? {
-                return start_existing::<E>(&name, &marker, spec, &egress);
-            }
-
-            // A new machine.
-            create::<E>(&name, &marker, spec, &egress)
-        })
+                // A new machine.
+                create::<E>(name, marker, spec, egress)
+            },
+        )
         .await
     }
 
@@ -429,41 +411,25 @@ impl Machines {
     pub(super) async fn stop<E: Engine>(&self, name: String) -> Result<MachineStop> {
         // Validate before claiming, so an invalid name never enters the in-flight map.
         let marker = machine_marker(&self.dir, &name)?;
-        // Claim the name for the whole operation, as `start` does. While the claim lives, no
-        // other operation can create or remove this marker. The same rule as in `start`
-        // applies: this future must run to completion.
-        let _claim = self.claim(&name, State::Stopping)?;
-        // Keep the daemon's lock and its egress state alive, as in `start`.
-        let lock = Arc::clone(&self.lock);
-        let egress = Arc::clone(&self.egress);
 
-        // Engine calls and file I/O block, so the rest runs on the blocking pool.
-        blocking(move || {
-            // Holds the daemon's lock while this closure runs, as in `start`.
-            let _lock = lock;
-
+        // While the claim lives, no other operation can create or remove this marker.
+        self.with_claim(name, marker, State::Stopping, |name, marker, egress| {
             // Checked under the claim: `start` claims a name before it writes the marker, so a
             // check made before claiming could miss a machine that is about to boot.
-            if !marker_exists(&marker)? {
+            if !marker_exists(marker)? {
                 return Ok(MachineStop::NotRunning);
             }
 
             // The one read of the marker: the kind, the power, and the record `power_off`
             // writes back all come from it.
-            let record = read_marker(&marker);
+            let record = read_marker(marker);
 
             // The engine is not asked about a durable machine whose record says `off`.
             if is_durable_and_off(&record) {
                 return Ok(MachineStop::NotRunning);
             }
 
-            take_down::<E>(
-                &name,
-                &marker,
-                record,
-                &egress,
-                &format!("mchn stop {name}"),
-            )
+            take_down::<E>(name, marker, record, egress, &format!("mchn stop {name}"))
         })
         .await
     }
@@ -492,57 +458,54 @@ impl Machines {
     ) -> Result<MachineDelete> {
         // Validate before claiming, so an invalid name never enters the in-flight map.
         let marker = machine_marker(&self.dir, &name)?;
-        // Claim the name for the whole operation, as `stop` does. Meanwhile `status` and `list`
-        // show the machine `deleting`, and every other operation on it fails with that state.
-        let _claim = self.claim(&name, State::Deleting)?;
 
-        // Keep the daemon's lock and its egress state alive, as in `start`.
-        let lock = Arc::clone(&self.lock);
-        let egress = Arc::clone(&self.egress);
-
-        // Engine calls and file I/O block, so the rest runs on the blocking pool.
-        blocking(move || {
-            // Holds the daemon's lock while this closure runs, as in `start`.
-            let _lock = lock;
-
-            // Checked under the claim: `start` claims a name before it writes the marker, so a
-            // check made before claiming could miss a machine that is about to boot.
-            if !marker_exists(&marker)? {
-                return Ok(MachineDelete::NotFound);
-            }
-
-            let machine = E::Machine::attach(&name)?;
-
-            // A forced delete never asks the engine, so a machine it cannot report can still be
-            // deleted, and it tells everyone inside first, as `stop` does. An unforced one asks
-            // under the claim, so no `start` slips in between, and has no one to tell once the
-            // engine confirmed the machine off.
-            if force {
-                announce(&machine, &name, &format!("mchn delete {name}"));
-            } else {
-                let status = machine.status()?;
-                match status.state {
-                    State::Stopped | State::Failed => {}
-                    State::Running | State::Starting | State::Paused => {
-                        return Err(Error::MachineRunning { name });
-                    }
-                    // The engine is stopping the machine, which may still run: refuse, as
-                    // `start` does. The engine never reports `Deleting`, a claim's state.
-                    State::Stopping | State::Deleting => {
-                        return Err(Error::MachineBusy {
-                            name,
-                            state: status.state,
-                        });
-                    }
-                    // No usable answer is no evidence that the machine is off.
-                    State::Unknown => return Err(Error::MachineUnknown { name }),
+        // Meanwhile `status` and `list` show the machine `deleting`, and every other operation
+        // on it fails with that state.
+        self.with_claim(
+            name,
+            marker,
+            State::Deleting,
+            move |name, marker, egress| {
+                // Checked under the claim: `start` claims a name before it writes the marker, so a
+                // check made before claiming could miss a machine that is about to boot.
+                if !marker_exists(marker)? {
+                    return Ok(MachineDelete::NotFound);
                 }
-            }
 
-            destroy(machine, &marker, &egress, &name)?;
+                let machine = E::Machine::attach(name)?;
 
-            Ok(MachineDelete::Deleted)
-        })
+                // A forced delete never asks the engine, so a machine it cannot report can still be
+                // deleted, and it tells everyone inside first, as `stop` does. An unforced one asks
+                // under the claim, so no `start` slips in between, and has no one to tell once the
+                // engine confirmed the machine off.
+                if force {
+                    announce(&machine, name, &format!("mchn delete {name}"));
+                } else {
+                    let status = machine.status()?;
+                    let name = name.to_string();
+                    match status.state {
+                        State::Stopped | State::Failed => {}
+                        State::Running | State::Starting | State::Paused => {
+                            return Err(Error::MachineRunning { name });
+                        }
+                        // The engine is stopping the machine, which may still run: refuse, as
+                        // `start` does. The engine never reports `Deleting`, a claim's state.
+                        State::Stopping | State::Deleting => {
+                            return Err(Error::MachineBusy {
+                                name,
+                                state: status.state,
+                            });
+                        }
+                        // No usable answer is no evidence that the machine is off.
+                        State::Unknown => return Err(Error::MachineUnknown { name }),
+                    }
+                }
+
+                destroy(machine, marker, egress, name)?;
+
+                Ok(MachineDelete::Deleted)
+            },
+        )
         .await
     }
 
@@ -692,7 +655,7 @@ impl Machines {
                 continue;
             }
 
-            // Keep the daemon's lock and its egress state alive, as in `start`. A stop the
+            // Keep the daemon's lock and its egress state alive, as in `with_claim`. A stop the
             // deadline below gives up on keeps running, and keeps the lock held until it ends.
             let lock = Arc::clone(&self.lock);
             let egress = Arc::clone(&self.egress);
@@ -702,7 +665,7 @@ impl Machines {
                 // its marker, turned `off`, a vanished one loses it, and any other error keeps
                 // it as it is.
                 move || -> Result<MachineStop> {
-                    // Named so the clone lives until the closure ends, as in `start`.
+                    // Named so the clone lives until the closure ends, as in `with_claim`.
                     let _lock = lock;
                     let reason = "the Moon MCHN daemon is stopping";
                     take_down::<E>(&name, &marker, record, &egress, reason)
@@ -878,6 +841,45 @@ impl Machines {
             inflight: &self.inflight,
             name: name.to_string(),
         })
+    }
+
+    /// Runs `operation` on the blocking pool under a claim on `name` with `state`: the skeleton
+    /// `start`, `stop` and `delete` share. `operation` receives the name, `marker`, the path of
+    /// its marker, and the daemon's egress state.
+    ///
+    /// The caller validates the request first, `machine_marker` included, so an invalid one
+    /// never enters the in-flight map; `marker` is the path `machine_marker` returned.
+    ///
+    /// The claim lives until this future ends, whichever way it ends. So the future must run to
+    /// completion. Dropping it midway, for example by wrapping the call in a timeout, would
+    /// release the claim while `operation` keeps running: `spawn_blocking` work cannot be
+    /// cancelled once it has started. The server's deadlines apply to reading the request and
+    /// writing the reply only; the operation in between runs unbounded. At the teardown, the
+    /// server waits for the operation up to `TEARDOWN_TIMEOUT` and then goes on without it. The
+    /// future keeps running, so the claim stays and `stop_all` skips the name; the future drops
+    /// only as the daemon exits.
+    async fn with_claim<T: Send + 'static>(
+        &self,
+        name: String,
+        marker: PathBuf,
+        state: State,
+        operation: impl FnOnce(&str, &Path, &egress::State) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let _claim = self.claim(&name, state)?;
+
+        // Keep the daemon's lock and its egress state alive until the worker ends.
+        let lock = Arc::clone(&self.lock);
+        let egress = Arc::clone(&self.egress);
+
+        // Engine calls and file I/O block, so the operation runs on the blocking pool.
+        blocking(move || {
+            // Named, so the closure captures the clone and holds the daemon's lock until it
+            // ends: this closure may still change the directory after the daemon gave up on it
+            // at the teardown.
+            let _lock = lock;
+            operation(&name, &marker, &egress)
+        })
+        .await
     }
 }
 

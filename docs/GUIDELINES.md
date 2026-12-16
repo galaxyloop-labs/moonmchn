@@ -12,13 +12,13 @@ Write `let _claim = self.claim(..)?;`. A binding lives to the end of its scope, 
 
 `let _ = ..` is not a binding: it drops the value on that line. The `let_underscore_drop` lint rejects it for any type with a destructor.
 
-- `Machines::start` and `Machines::stop` hold their claim this way.
+- `Machines::with_claim` holds the claim of `start`, `stop` and `delete` this way.
 
 ### Bind inside a `move` closure what it must keep alive
 
 A closure captures only what its body uses. To make a closure own a value for as long as it runs, bind the value in the body: `let _lock = lock;`. Without a use in the body, the clone stays with the caller's future, which can drop while the closure still runs.
 
-- The blocking closures in `start`, `stop` and `stop_all` hold the daemon's lock until they end.
+- The blocking closures in `Machines::with_claim` and `stop_all` hold the daemon's lock until they end.
 
 ### Release in `Drop`
 
@@ -80,7 +80,7 @@ The daemon's async threads never block. Engine calls and file I/O go through `bl
 
 The closure must be `FnOnce() + Send + 'static`: it runs on another thread at any time, so it owns everything it uses. Write it as `move`, and clone beforehand whatever the caller still needs.
 
-- `start` and `stop` run their whole operation in one `blocking` call.
+- `Machines::with_claim` runs the whole operation of `start`, `stop` and `delete` in one `blocking` call.
 - `Machines::rows` spawns one task per machine to run them at once. Each `spawn_blocking` gets a block that clones the name for the closure and keeps the original for the `(name, claim, handle)` triple.
 
 ### Flatten the join error at one place
