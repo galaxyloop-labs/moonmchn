@@ -481,13 +481,13 @@ fn a_restart_never_reads_the_image_again() {
 #[test]
 fn start_boots_a_failed_machine_as_it_is() {
     let (dir, client) = daemon();
-    write_marker(dir.path(), "dead");
+    write_marker(dir.path(), "dead-boot");
 
-    let started = client.machine_start("dead", spec()).unwrap();
+    let started = client.machine_start("dead-boot", spec()).unwrap();
 
-    // The fake reports `dead` as failed even after a boot, so only the variant counts.
+    // The fake reports `dead-boot` as failed even after a boot, so only the variant counts.
     assert!(matches!(started, MachineStart::Started(_)), "{started:?}");
-    assert_eq!(common::calls("dead"), ["update", "power_on"]);
+    assert_eq!(common::calls("dead-boot"), ["update", "power_on"]);
 }
 
 #[test]
