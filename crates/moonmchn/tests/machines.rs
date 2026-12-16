@@ -26,8 +26,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 mod common;
 use common::{daemon, daemon_with_teardown, daemon_with_thread};
@@ -1327,11 +1328,17 @@ fn list_reports_a_boot_with_no_record_yet() {
         ..spec()
     };
     let boot = thread::spawn(move || other.machine_start("pinning", slow));
-    // The fake resolves the image in 200 ms, and a new machine's record waits for its pin, so
-    // 50 ms in, the boot holds its claim with no record yet.
-    thread::sleep(Duration::from_millis(50));
+    // The fake holds the image's resolution until the gate opens, and a new machine's record
+    // waits for its pin: once `status` finds the boot, it holds its claim with no record.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while client.machine_status("pinning").is_err() {
+        assert!(Instant::now() < deadline, "the boot never claimed its name");
+        thread::sleep(Duration::from_millis(10));
+    }
 
     let list = client.machine_list().unwrap();
+    // Opened before the assertions, so a failure leaves no boot held.
+    common::SLOW_IMAGE_OPEN.store(true, Ordering::SeqCst);
 
     assert_eq!(
         list,

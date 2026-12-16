@@ -16,6 +16,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -34,6 +35,10 @@ static BINDINGS: Mutex<Vec<(String, EgressEndpoint)>> = Mutex::new(Vec::new());
 /// run in parallel, so a test that reads it uses a machine name no other test uses.
 static CALLS: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new());
 
+/// Whether the fake resolves `ghcr.io/org/slow:latest`. Until a test opens it, a new machine
+/// with that image holds its claim with no record, however slow the runner.
+pub static SLOW_IMAGE_OPEN: AtomicBool = AtomicBool::new(false);
+
 pub struct FakeEngine;
 
 impl Engine for FakeEngine {
@@ -46,9 +51,11 @@ impl Engine for FakeEngine {
                 image: image.to_string(),
                 message: "the fake registry has no such image".to_string(),
             }),
-            // Slow to resolve, so a new machine holds its claim with no record for 200 ms.
+            // Held until a test opens `SLOW_IMAGE_OPEN`.
             "ghcr.io/org/slow:latest" => {
-                thread::sleep(Duration::from_millis(200));
+                while !SLOW_IMAGE_OPEN.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(10));
+                }
                 Digest::parse(&format!("sha256:{}", "f".repeat(64)))
             }
             _ => Digest::parse(&format!("sha256:{}", "f".repeat(64))),
