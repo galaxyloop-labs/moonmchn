@@ -1423,9 +1423,9 @@ dependencies = [
 
 [[package]]
 name = "smolmachines"
-version = "1.38.1"
+version = "1.40.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b384caad7b9819b4e1ef63962a743fa7756e694fec4e733f93a2f9fd26ede480"
+checksum = "78c174f190e40056c7cf9952b345a362aad084556f5aaec6b024d2256046f4e5"
 dependencies = [
  "flate2",
  "futures-util",

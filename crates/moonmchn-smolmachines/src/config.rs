@@ -84,6 +84,7 @@ pub fn resources(resources: &Resources) -> smolmachines::Resources {
         // Mediated egress needs virtio-net's host-side network stack: the engine refuses it on TSI.
         network_backend: Some(smolmachines::NetworkBackend::VirtioNet),
         disk_durability: None,
+        no_workspace: None,
     }
 }
 
@@ -182,6 +183,7 @@ mod tests {
                 // on TSI.
                 network_backend: Some(smolmachines::NetworkBackend::VirtioNet),
                 disk_durability: None,
+                no_workspace: None,
             }
         );
     }
