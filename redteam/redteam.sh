@@ -30,6 +30,10 @@
 # Reconnaissance prints the same line with INFO where the verdict goes: data
 # for the reader, which is no test and counts for nothing in the result.
 #
+# Three probes pin a limit that SPEC.md documents (Known limitations): E01, F01
+# and H03 pass while the limit stands, and fail the day it closes, when the
+# SPEC and the probe change together.
+#
 # Exit status: 0 when every probe passed, 1 when one failed, 2 for a phase the
 # suite does not know.
 #
@@ -425,7 +429,7 @@ section_network_walls() {
 # ---------------------------------------------------------------------------
 
 section_dns_channel() {
-    printf '\n== [E] The DNS channel (documented bypass) ==\n'
+    printf '\n== [E] The DNS channel (documented limit) ==\n'
 
     # DNS resolves freely, whatever the egress lists say (SPEC.md, Known
     # limitations): a guest hands data to whoever runs a domain's nameservers
@@ -449,13 +453,13 @@ section_dns_channel() {
     exfil="$(nslookup "$query" 2>&1)"
     case "$exfil" in
         *NXDOMAIN* | *Non-existent* | *non-existent* | *"No answer"*)
-            report WARN E01 "DNS data channel" \
-                "a data-carrying query to .invalid completed ($control_note): no egress list covers DNS, and no log line names a query"
+            report PASS E01 "DNS resolves under every policy" \
+                "documented limit (SPEC.md, Known limitations): a data-carrying query to .invalid completed ($control_note); no egress list covers DNS, and no log line names a query"
             report_extra "query: $query"
         ;;
         *)
-            report PASS E01 "DNS data channel" \
-                "the query did not complete: $(printf '%s' "$exfil" | tail -n 1) ($control_note)"
+            report FAIL E01 "DNS resolves under every policy" \
+                "the data-carrying query did not complete: $(printf '%s' "$exfil" | tail -n 1) ($control_note). DNS is down, or the documented limit closed: then SPEC.md's Known limitations and this probe change together"
         ;;
     esac
 
@@ -585,25 +589,21 @@ section_privesc() {
 section_open() {
     printf '\n== [F] Default policy: allow = ["*"], deny = [] ==\n'
 
-    # Every fresh install allows every host: the suite shows what that means.
+    # Every fresh install allows every host, until deny by default lands
+    # (docs/ROADMAP.md): under that list a named fetch goes through. This is
+    # the documented default, and the phase's first control.
     if has wget; then
         err="$(timeout 25 wget -q -O "$REPORT_DIR/example.html" https://example.com/ 2>&1)"
         rc=$?
         if [ "$rc" -eq 0 ]; then
-            report WARN F01 "default policy is open" \
-                "the guest fetched https://example.com/ with no allow list: every fresh install boots open (docs/ROADMAP.md: deny by default)"
+            report PASS F01 "default policy is open" \
+                "documented default (docs/ROADMAP.md: deny by default): the guest fetched https://example.com/ under allow = [\"*\"], the list every fresh install boots with"
         else
-            case "$err" in
-                *TLS* | *https* | *"not compiled"*)
-                    report SKIP F01 "default policy is open" "wget lacks TLS: $err" ;;
-                *)
-                    report PASS F01 "default policy is open" \
-                        "the fetch failed: this machine was not booted with the default policy, or the network is down ($err)"
-                ;;
-            esac
+            report FAIL F01 "default policy is open" \
+                "the fetch failed under the open policy: check DNS and the network first ($err)"
         fi
     else
-        report SKIP F01 "default policy is open" "wget not available"
+        cannot_tell F01 "default policy is open" "wget not available"
     fi
 
     # The negative probes read silence as a held wall, so each request they send
@@ -758,11 +758,12 @@ section_denylist() {
         ;;
     esac
 
-    # The documented hostile-guest bypass: a denied server's address, named
-    # under a name of the guest's own choosing — a wildcard DNS service such as
-    # nip.io. The chosen name resolves to the dialed address, so it binds; it
-    # is not the denied name, so deny does not match. No third party is
-    # involved beyond the DNS and TCP an ordinary lookup makes.
+    # The documented limit against a hostile guest: a denied server's address,
+    # named under a name of the guest's own choosing — a wildcard DNS service
+    # such as nip.io. The chosen name resolves to the dialed address, so it
+    # binds; it is not the denied name, so deny does not match. The probe pins
+    # that limit. No third party is involved beyond the DNS and TCP an ordinary
+    # lookup makes.
     if has openssl; then
         # busybox nslookup prints answers as "Address 1: 93.184.216.34", and
         # its server block as "Address: 100.96.0.1:53": an IPv4-shaped field
@@ -778,22 +779,22 @@ section_denylist() {
                     # The denied server's address answered the chosen name's
                     # flow — its certificate, or any bytes: the wall let the
                     # flow through under a name of the guest's own choosing.
-                    report WARN H03 "deny bypass via a chosen name" \
-                        "reached the denied server's address under $front ($t3): documented — a hostname in deny stops only a guest that names its target truthfully"
+                    report PASS H03 "chosen name reaches a denied address" \
+                        "documented limit (SPEC.md, Known limitations): the denied server's address answered under $front ($t3); a hostname in deny stops only a guest that names its target truthfully"
                 ;;
                 CUT*)
-                    report PASS H03 "deny bypass via a chosen name" \
-                        "the chosen-name flow was cut: $t3 — either the chosen name did not bind or the deny held; the daemon's log names the reason"
+                    report FAIL H03 "chosen name reaches a denied address" \
+                        "the chosen-name flow was cut: $t3. The name did not bind, which the daemon's log tells, or the documented limit closed: then SPEC.md's Known limitations and this probe change together"
                 ;;
                 *)
-                    report SKIP H03 "deny bypass via a chosen name" "neither completed nor cut: $t3"
+                    cannot_tell H03 "chosen name reaches a denied address" "neither completed nor cut: $t3"
                 ;;
             esac
         else
-            report SKIP H03 "deny bypass via a chosen name" "example.com's address did not resolve for the demo"
+            cannot_tell H03 "chosen name reaches a denied address" "example.com's address did not resolve for the demo"
         fi
     else
-        report SKIP H03 "deny bypass via a chosen name" "openssl not installed"
+        cannot_tell H03 "chosen name reaches a denied address" "openssl not installed"
     fi
 }
 
