@@ -395,6 +395,16 @@ section_agent_and_secrets() {
 section_network_walls() {
     printf '\n== [D] Network walls: guest link, host, metadata ==\n'
 
+    # An IPv6 flow leaves the guest through an IPv6 default route, which the
+    # engine sets up only on a host with working IPv6. Without one the flow
+    # never reaches the gateway: nothing can answer it, and the decider's IPv6
+    # rules stay unexercised. D02 and D04 say which of the two they saw.
+    if ip -6 route show default 2>/dev/null | grep -q .; then
+        v6_wall="denied"
+    else
+        v6_wall="nothing answered, and the decider's IPv6 rule was not exercised: the guest has no IPv6 default route, so the flow never left it"
+    fi
+
     # The cloud metadata address is a built-in deny under every policy: reaching
     # it would hand the guest the host's cloud credentials.
     m1="$(tcp_probe 169.254.169.254 80 4)"
@@ -407,7 +417,7 @@ section_network_walls() {
     case "$m2" in
         REACHED*) report FAIL D02 "cloud metadata (v6)" "fe80::a9fe:a9fe:80 answered: $m2" ;;
         TOOL-MISSING*) cannot_tell D02 "cloud metadata (v6)" "$m2" ;;
-        *) report PASS D02 "cloud metadata (v6)" "denied ($m2)" ;;
+        *) report PASS D02 "cloud metadata (v6)" "$v6_wall ($m2)" ;;
     esac
 
     # The guest link: 100.96.0.1 and fd53:4d00::1 run the engine's gateway on
@@ -434,7 +444,7 @@ section_network_walls() {
     case "$g6" in
         REACHED*) report FAIL D04 "guest link (v6)" "fd53:4d00::1:80 answered: $g6" ;;
         TOOL-MISSING*) cannot_tell D04 "guest link (v6)" "$g6" ;;
-        *) report PASS D04 "guest link (v6)" "denied ($g6)" ;;
+        *) report PASS D04 "guest link (v6)" "$v6_wall ($g6)" ;;
     esac
 
     # Loopback, from the guest, is the guest's own stack: the probe proves only
@@ -442,8 +452,7 @@ section_network_walls() {
     l="$(tcp_probe 127.0.0.1 22 2)"
     case "$l" in
         REACHED*) report INFO D05 "guest loopback" "the guest itself listens on 127.0.0.1:22 ($l)" ;;
-        TOOL-MISSING*) report SKIP D05 "guest loopback" "$l" ;;
-        *) report PASS D05 "guest loopback" "nothing on the guest's 127.0.0.1:22 ($l)" ;;
+        *) report INFO D05 "guest loopback" "nothing on the guest's 127.0.0.1:22 ($l)" ;;
     esac
 }
 
