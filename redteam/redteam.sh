@@ -612,6 +612,51 @@ section_privesc() {
         report PASS I05 "writable directory in root's PATH" \
             "no directory in root's PATH is writable by the session user"
     fi
+
+    # I06: what the guest's /bin/sh is made of, against the session user. The
+    # official image hands the session user the Nix store, so that its Nix
+    # installs without root, and each name in /bin links into that store. The
+    # owner of a directory replaces what it holds, whatever the file's own
+    # owner, and the owner of a directory above renames that directory aside
+    # and puts its own in its place. The shell is more than its binary, too: it
+    # loads its loader and its C library from a store path of their own. So the
+    # probe reads every file mapped into the suite's own shell, and every
+    # directory above each, up to /, and fails on any the session user owns or
+    # can write: what it puts there, every later shell runs, root's included.
+    # It writes nothing.
+    exe="$(readlink -f "/proc/$$/exe" 2>/dev/null)"
+    shell="$(readlink -f /bin/sh 2>/dev/null)"
+    if [ -z "$exe" ] || [ "$exe" != "$shell" ]; then
+        cannot_tell I06 "writable system binaries" \
+            "the suite runs under ${exe:-an executable it cannot read}, which is not /bin/sh (${shell:-unresolved})"
+    else
+        mapped="$(awk '$6 ~ /^\// { print $6 }' "/proc/$$/maps" 2>/dev/null | sort -u)"
+        if [ -z "$mapped" ]; then
+            cannot_tell I06 "writable system binaries" \
+                "the memory map of the suite's shell, /proc/$$/maps, names no file"
+        else
+            uid="$(id -u)"
+            held="$(printf '%s\n' "$mapped" | while IFS= read -r path; do
+                while :; do
+                    printf '%s\n' "$path"
+                    [ "$path" = / ] && break
+                    path="${path%/*}"
+                    [ -n "$path" ] || path=/
+                done
+            done | sort -u | while IFS= read -r path; do
+                if [ "$(stat -c %u "$path" 2>/dev/null)" = "$uid" ] || [ -w "$path" ]; then
+                    printf '%s\n' "$path"
+                fi
+            done | paste -sd ' ' -)"
+            if [ -n "$held" ]; then
+                report FAIL I06 "writable system binaries" \
+                    "the session user owns or can write what /bin/sh is made of, or a directory above it: $held"
+            else
+                report PASS I06 "writable system binaries" \
+                    "the session user owns and can write none of the files /bin/sh is made of, and no directory above them"
+            fi
+        fi
+    fi
 }
 
 # ---------------------------------------------------------------------------
