@@ -49,10 +49,14 @@
 //!   left no machine behind (any boot error except `MachineLeftover`).
 //! - `stop`, through `power_off`, once the engine reported `MachineNotFound`. A machine the
 //!   engine powered off keeps its marker, rewritten `off`, for the next `start`.
+//! - `stop`, through `destroy`, for an ephemeral machine: its stop deletes it, on the same
+//!   outcomes as `delete`.
+//! - `start`, through `destroy`, for an ephemeral machine the engine reports `Stopped` or
+//!   `Failed`: a one-off machine is never booted again, so a new one takes its place.
 //! - `delete`, through `destroy`, once the engine deleted the machine or reported
 //!   `MachineNotFound`. It never reads the marker's content, so it clears a record nothing else
 //!   can read.
-//! - `stop_all`, at the daemon's teardown, on the same outcome as `stop`. A machine still in
+//! - `stop_all`, at the daemon's teardown, on the same outcomes as `stop`. A machine still in
 //!   flight gets no stop and keeps its marker, and so does a machine whose stop has not
 //!   returned by the deadline.
 //!
@@ -310,16 +314,19 @@ impl Machines {
     /// registry. An invalid image never reaches `start`: the request fails to deserialize
     /// first.
     ///
-    /// - `Started`: a new machine booted; a machine the engine reports `Stopped` or `Failed`
-    ///   booted with its disk and the request's settings; or a paused machine resumed, when its
-    ///   record holds the request's settings.
+    /// - `Started`: a new machine booted; a durable machine the engine reports `Stopped` or
+    ///   `Failed` booted with its disk and the request's settings; an ephemeral one deleted, and
+    ///   a new one booted in its place; or a paused machine resumed, when its record holds the
+    ///   request's settings.
     /// - `AlreadyRunning`: running or starting with the request's settings, so nothing
     ///   changes. This makes `start` idempotent.
     /// - Errors: `InvalidMachineName`; `InvalidMountSource` when a mount source is not an
     ///   absolute path; `Io`, naming the source as written, when a mount source does not
     ///   resolve, such as a directory that does not exist; `MachineBusy` when another operation
     ///   holds the name or the engine reports the machine stopping; `MachineRecordUnreadable`
-    ///   when the machine's record is empty or does not parse; `MachineImageMismatch` when the
+    ///   when the machine's record is empty or does not parse; `MachineIsDurable` when an
+    ///   ephemeral request names a durable machine, and `MachineIsEphemeral` the other way
+    ///   round; `MachineImageMismatch` when the
     ///   request names another image than the record; `MachineConfigMismatch` when the machine
     ///   runs, or is paused, with other settings; `MachineUnknown` when the engine cannot report
     ///   it; `MachineFailed` when the engine reports it failed and refuses to boot it;
@@ -374,34 +381,23 @@ impl Machines {
                 return start_existing::<E>(&name, &marker, spec, &egress);
             }
 
-            // A new machine. Pin its image and mint its token before writing the marker, so a
-            // failed resolution, an image that contradicts its pin, or a failed mint leaves no
-            // marker and no machine behind.
-            let spec = pin::<E>(spec)?;
-            let token = egress::Token::mint()?;
-            let minted = Marker {
-                power: Power::On,
-                egress: MarkerEgress { token },
-                spec,
-            };
-
-            // The claim keeps every other operation off the name, so no marker appeared since
-            // the check; `write_marker` still refuses to replace one, as a guard. A failed write
-            // (permissions, a name too long for the filesystem) creates no marker, so there is
-            // nothing to undo.
-            write_marker(&marker, &minted)?;
-            let binding = egress.register(&name, &minted);
-            boot::<E>(&name, &marker, minted.spec, &egress, &binding)
+            // A new machine.
+            create::<E>(&name, &marker, spec, &egress)
         })
         .await
     }
 
-    /// Powers a machine off and keeps its disk and its marker, or reports it not running.
+    /// Powers a durable machine off and keeps its disk and its marker, deletes an ephemeral
+    /// one, or reports it not running.
     ///
-    /// - `Stopped`: the engine powered the machine off. Its token is retired, and its marker is
-    ///   rewritten `off` with the spec it ran with, for the next `start`.
-    /// - `NotRunning`: no machine of Moon MCHN's runs under this name. There is no marker, the
-    ///   marker says `off` and the engine is not asked, or the engine reported the machine gone
+    /// - `Stopped`: the engine powered the durable machine off. Its token is retired, and its
+    ///   marker is rewritten `off` with the spec it ran with, for the next `start`.
+    /// - `Deleted`: the machine was ephemeral. `destroy` deleted it with its disk, or the
+    ///   engine reported it gone, and its marker is removed with its token. An ephemeral
+    ///   marker that says `off` is deleted the same way: `stop` is how a one-off machine is
+    ///   discarded, whatever its state.
+    /// - `NotRunning`: no machine of Moon MCHN's runs under this name. There is no marker, a
+    ///   durable machine's marker says `off` and the engine is not asked, or the engine reported the machine gone
     ///   (`MachineNotFound`) and the stale marker is removed with its token.
     /// - Errors: `InvalidMachineName`; `MachineBusy` when another operation holds the name;
     ///   filesystem and engine errors otherwise. An engine error keeps the marker as it is, `on`
@@ -434,7 +430,14 @@ impl Machines {
                 return Ok(MachineStop::NotRunning);
             }
 
-            if is_stopped_record(&marker) {
+            // A record that cannot be read gives no kind, so its machine is powered off with
+            // its disk kept, the choice that loses nothing.
+            let ephemeral = read_marker(&marker)
+                .ok()
+                .flatten()
+                .is_some_and(|stored| stored.spec.ephemeral);
+
+            if !ephemeral && is_stopped_record(&marker) {
                 // The record says `off`: the engine confirmed this machine stopped, so there is
                 // nothing to stop and no one to tell, and the engine is not asked.
                 return Ok(MachineStop::NotRunning);
@@ -449,6 +452,12 @@ impl Machines {
                 &broadcast(&name, &format!("mchn stop {name}")),
                 ANNOUNCE_TIMEOUT,
             ));
+
+            // A one-off machine's disk is never kept: its stop is its end.
+            if ephemeral {
+                destroy(machine, &marker, &egress, &name)?;
+                return Ok(MachineStop::Deleted);
+            }
 
             if power_off(&machine, &marker, &egress, &name)? {
                 Ok(MachineStop::Stopped)
@@ -540,37 +549,52 @@ impl Machines {
         .await
     }
 
-    /// Lists every machine Moon MCHN owns, sorted by name.
+    /// Lists every machine Moon MCHN owns, sorted by name, each with the spec its record holds.
     ///
     /// - A name in flight reports its claim's state with no pid, as in `status`.
     /// - Every other marker gets the engine's answer, through `attach` then `status`.
     /// - A machine the engine fails to report becomes an `Unknown` row, so one broken machine
     ///   hides none of the others; `status <name>` shows its error.
+    /// - Each row's `marker` is its record's spec, or `None` for a record that is empty, does
+    ///   not parse or cannot be read: the row still shows, so a corrupt record cannot hide a
+    ///   machine.
     ///
-    /// `list` takes no claim and never reads a marker's content, so a corrupt record cannot
-    /// hide a machine. Like `status`, it may observe other operations midway.
-    pub(super) async fn list<E: Engine>(&self) -> Result<Vec<machine::Status>> {
+    /// `list` takes no claim. Like `status`, it may observe other operations midway.
+    pub(super) async fn list<E: Engine>(&self) -> Result<Vec<MachineStatus>> {
         // Copy the whole map in a statement of its own, so the lock is free again before any
         // I/O, as in `status`. The copy serves twice below: for the in-flight rows, and to keep
         // those names away from the engine.
         let inflight = claims(&self.inflight).names.clone();
 
-        // A name in flight needs no engine call: its claim says what is happening to it.
-        let mut statuses: Vec<machine::Status> = inflight
+        // A name in flight needs no engine call: its claim says what is happening to it. Its
+        // record still needs reading, for the spec, and that read blocks, so it runs on the
+        // pool like every other.
+        let reads: Vec<_> = inflight
             .iter()
-            .map(|(name, &state)| status_without_pid(name.clone(), state))
+            .map(|(name, &state)| {
+                let handle = task::spawn_blocking({
+                    let path = self.dir.join(name);
+                    move || stored_spec(&path)
+                });
+                (name.clone(), state, handle)
+            })
             .collect();
 
-        // Query the engine about every other marker. `collect` starts every query before the
-        // first `.await` below, so they run in parallel on the blocking pool and the list takes
-        // about as long as the slowest machine.
+        // Query the engine about every other marker, and read its record in the same task.
+        // `collect` starts every task before the first `.await` below, so the reads and the
+        // queries run in parallel on the blocking pool, and the list takes about as long as
+        // the slowest machine.
         //
-        // Each handle stays next to its name, because a query that panics still needs a row and
-        // its `JoinError` carries no name. That is also why this is a `Vec` of pairs: a
+        // The task returns the engine's `Result` next to the spec, without `?`: a machine the
+        // engine fails to report keeps the spec its record holds.
+        //
+        // Each handle stays next to its name, because a task that panics still needs a row and
+        // its `JoinError` carries no name. That is also why these are `Vec`s of tuples: a
         // `JoinSet` would hand back the same nameless error.
         //
-        // ponytail: one blocking task and one engine query per marker; the ceiling is fleets of
-        // hundreds. Past that, add an engine call that reports every machine at once.
+        // ponytail: one blocking task per machine, and one engine query per machine not in
+        // flight; the ceiling is fleets of hundreds. Past that, add an engine call that reports
+        // every machine at once.
         let queries: Vec<_> = self
             .names()?
             .into_iter()
@@ -578,25 +602,41 @@ impl Machines {
             .map(|name| {
                 let handle = task::spawn_blocking({
                     let name = name.clone();
-                    move || E::Machine::attach(&name)?.status()
+                    let path = self.dir.join(&name);
+                    move || {
+                        let spec = stored_spec(&path);
+                        let status = E::Machine::attach(&name).and_then(|machine| machine.status());
+                        (status, spec)
+                    }
                 });
                 (name, handle)
             })
             .collect();
 
-        // Await the queries in turn. The order costs nothing: they are all running already.
+        // Await the tasks in turn. The order costs nothing: they are all running already.
+        let mut rows = Vec::new();
+
+        for (name, state, handle) in reads {
+            rows.push(MachineStatus {
+                status: status_without_pid(name, state),
+                // A read that panicked leaves the row without its spec.
+                marker: handle.await.ok().flatten(),
+            });
+        }
+
         for (name, handle) in queries {
-            let status = match handle.await {
-                Ok(Ok(status)) => status,
-                Ok(Err(_)) | Err(_) => status_without_pid(name, State::Unknown),
+            let (status, marker) = match handle.await {
+                Ok((Ok(status), spec)) => (status, spec),
+                Ok((Err(_), spec)) => (status_without_pid(name, State::Unknown), spec),
+                Err(_) => (status_without_pid(name, State::Unknown), None),
             };
-            statuses.push(status);
+            rows.push(MachineStatus { status, marker });
         }
 
         // The rows come from the map and the directory, in no particular order.
-        statuses.sort_by(|a, b| a.name.cmp(&b.name));
+        rows.sort_by(|a, b| a.status.name.cmp(&b.status.name));
 
-        Ok(statuses)
+        Ok(rows)
     }
 
     /// Counts the machines, and closes admission when the shutdown may go ahead.
@@ -637,7 +677,8 @@ impl Machines {
         Ok(count)
     }
 
-    /// Stops every machine whose marker does not say `off`: the daemon's teardown.
+    /// Stops every machine whose marker does not say `off`, and deletes every ephemeral one: the
+    /// daemon's teardown.
     ///
     /// The daemon calls it after `close` has closed admission, so no new operation can start,
     /// and after waiting a bounded time (`TEARDOWN_TIMEOUT`) for the request handlers. An
@@ -645,14 +686,17 @@ impl Machines {
     /// gets no stop: a stop on top of a boot could race it, and its claim is reported even when
     /// its record says `off`, as a restart's does until it boots. Any other marker that says
     /// `off` is skipped: its machine runs nothing, so it gets no engine call and no outcome.
-    /// Every other machine is announced and powered off as `stop` does, all in parallel, and one
-    /// deadline, `timeout` from the start of the wait, bounds them all.
+    /// Every other machine is announced and powered off, or deleted when it is ephemeral, as
+    /// `stop` does, all in parallel, and one deadline, `timeout` from the start of the wait,
+    /// bounds them all.
     ///
     /// Returns each name with its outcome, in no particular order:
     ///
-    /// - `Ok(())`: the engine powered the machine off, and its marker turned `off`, or stayed as
-    ///   it is when it does not read; or the engine reported it gone (`MachineNotFound`), and
-    ///   its marker is removed.
+    /// - `Ok(MachineStop::Stopped)`: the engine powered the durable machine off, and its marker
+    ///   turned `off`, or stayed as it is when it does not read; or the engine reported it gone
+    ///   (`MachineNotFound`), and its marker is removed.
+    /// - `Ok(MachineStop::Deleted)`: the machine was ephemeral, and `destroy` deleted it, or
+    ///   the engine reported it gone; its marker is removed either way.
     /// - `Err(MachineBusy)` with the claim's state: an operation still runs on the machine, so
     ///   no stop started, and the marker stays for that operation or for the next daemon.
     /// - `Err(MachineBusy)` with `Stopping`: the deadline passed with the stop still running.
@@ -666,7 +710,7 @@ impl Machines {
     pub(super) async fn stop_all<E: Engine>(
         &self,
         timeout: Duration,
-    ) -> Result<Vec<(String, Result<()>)>> {
+    ) -> Result<Vec<(String, Result<MachineStop>)>> {
         // Copy the claims in a statement of its own, as in `list`, so the lock is free again
         // before any I/O. Admission is closed, so no claim can appear after this copy. One may
         // still vanish when its operation ends, which costs that machine its stop.
@@ -704,9 +748,14 @@ impl Machines {
                 let name = name.clone();
                 // The same outcomes as in `stop`: a stopped machine keeps its marker, turned
                 // `off`, a vanished one loses it, and any other error keeps it as it is.
-                move || -> Result<()> {
+                move || -> Result<MachineStop> {
                     // Named so the clone lives until the closure ends, as in `start`.
                     let _lock = lock;
+                    // The kind, read as in `stop`: an unreadable record counts as durable.
+                    let ephemeral = read_marker(&marker)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|stored| stored.spec.ephemeral);
                     let machine = E::Machine::attach(&name)?;
                     // Announced as in `stop`, with the daemon's reason.
                     drop(machine.exec(
@@ -714,9 +763,14 @@ impl Machines {
                         ANNOUNCE_TIMEOUT,
                     ));
 
-                    power_off(&machine, &marker, &egress, &name)?;
+                    // A one-off machine ends with the daemon, as with `stop`.
+                    if ephemeral {
+                        destroy(machine, &marker, &egress, &name)?;
+                        return Ok(MachineStop::Deleted);
+                    }
 
-                    Ok(())
+                    power_off(&machine, &marker, &egress, &name)?;
+                    Ok(MachineStop::Stopped)
                 }
             });
             stops.push((name, handle));
@@ -905,6 +959,33 @@ fn boot<E: Engine>(
     Ok(MachineStart::Started(machine.status()?))
 }
 
+/// Creates `name`, a machine with no marker: pins its image, mints its token, writes its
+/// marker, and boots it.
+///
+/// The image is pinned and the token minted before the marker is written, so a failed
+/// resolution, an image that contradicts its pin, or a failed mint leaves no marker and no
+/// machine behind. The caller's claim keeps every other operation off the name, so no marker
+/// appears in between; `write_marker` still refuses to replace one, as a guard. A failed write
+/// (permissions, a name too long for the filesystem) creates no marker, so there is nothing to
+/// undo.
+fn create<E: Engine>(
+    name: &str,
+    marker: &Path,
+    spec: machine::Spec,
+    egress: &egress::State,
+) -> Result<MachineStart> {
+    let spec = pin::<E>(spec)?;
+    let token = egress::Token::mint()?;
+    let minted = Marker {
+        power: Power::On,
+        egress: MarkerEgress { token },
+        spec,
+    };
+    write_marker(marker, &minted)?;
+    let binding = egress.register(name, &minted);
+    boot::<E>(name, marker, minted.spec, egress, &binding)
+}
+
 /// Starts `name` when a marker exists: Moon MCHN already owns a machine under that name.
 ///
 /// The record decides first, then the image, then the engine, so a refusal the record alone
@@ -912,12 +993,18 @@ fn boot<E: Engine>(
 ///
 /// - The record: an empty one, or one that does not parse, refuses the start with
 ///   `MachineRecordUnreadable`.
+/// - The kind: a request whose `ephemeral` differs from the record's refuses the start, with
+///   `MachineIsDurable` for an ephemeral request and `MachineIsEphemeral` for a durable one,
+///   whatever the machine's state.
 /// - The image: a request that does not name the record's image refuses it with
 ///   `MachineImageMismatch`, whatever the machine's state.
 /// - The engine: `Running`, `Starting` and `Paused` go to `reuse`, which compares the
 ///   settings alone. `Stopping` refuses with `MachineBusy`, and `Unknown` with
 ///   `MachineUnknown`.
-/// - `Stopped` and `Failed`: the machine boots with its disk. The next spec takes the record's
+/// - `Stopped` and `Failed`, for an ephemeral machine: `destroy` deletes it, then `pin` and a
+///   new marker, as for a new machine, and `boot` starts one in its place. A one-off machine's
+///   disk is never booted twice. A failed delete returns with the marker kept, as in `delete`.
+/// - `Stopped` and `Failed`, for a durable machine: it boots with its disk. The next spec takes the record's
 ///   image, its digest included, and the request's settings; nothing pins the image again.
 ///   `Machine::update` moves the engine to those settings, and its error returns with the
 ///   engine and the record as they were. Then a new token is minted, the record is rewritten
@@ -929,7 +1016,8 @@ fn boot<E: Engine>(
 ///   `MachineFailed`, which names `mchn delete`: a machine the engine no longer holds fails in
 ///   `update`, ahead of the boot.
 ///
-/// No way out removes the marker or deletes the machine: `mchn delete` alone does. Errors from
+/// For a durable machine, no way out removes the marker or deletes the machine: `mchn delete`
+/// alone does. Errors from
 /// the engine return at once with the marker kept: failing to inspect a machine is no evidence
 /// that it is gone.
 fn start_existing<E: Engine>(
@@ -947,6 +1035,22 @@ fn start_existing<E: Engine>(
         }
         Err(e) => return Err(e),
     };
+
+    // The kind is fixed at the first start: a request of the other kind is a mistake, and
+    // honoring it would either delete a machine the user keeps or keep one they meant to drop.
+    match (record.spec.ephemeral, spec.ephemeral) {
+        (false, true) => {
+            return Err(Error::MachineIsDurable {
+                name: name.to_string(),
+            });
+        }
+        (true, false) => {
+            return Err(Error::MachineIsEphemeral {
+                name: name.to_string(),
+            });
+        }
+        _ => {}
+    }
 
     if !record.spec.names_the_image_of(&spec) {
         return Err(Error::MachineImageMismatch {
@@ -977,6 +1081,14 @@ fn start_existing<E: Engine>(
         // record as they were; the record turns `on` before the token is registered, so the
         // token answers only once the record holds it.
         State::Failed | State::Stopped => {
+            // A one-off machine's disk is never booted twice: delete it, and create a new one
+            // in its place, its image pinned again. A failed delete returns with the marker
+            // kept, as in `delete`.
+            if record.spec.ephemeral {
+                destroy(machine, marker, egress, name)?;
+                return create::<E>(name, marker, spec, egress);
+            }
+
             let failed = status.state == State::Failed;
 
             let next = machine::Spec {
@@ -1225,6 +1337,14 @@ fn prepare_marker(path: &Path, marker: &Marker) -> Result<tempfile::NamedTempFil
     file.as_file().sync_all().map_err(|e| Error::io(path, e))?;
 
     Ok(file)
+}
+
+/// The spec a machine's record holds, for `list`: `None` when the record is missing, empty,
+/// does not parse or cannot be read, so the machine still gets its row.
+///
+/// Only the spec leaves the daemon; the egress token stays in the marker.
+fn stored_spec(path: &Path) -> Option<machine::Spec> {
+    read_marker(path).ok().flatten().map(|stored| stored.spec)
 }
 
 /// Reads a machine record file and returns the marker it holds.

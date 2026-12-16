@@ -596,6 +596,54 @@ fn a_bare_start_keeps_the_machines_own_image() {
 }
 
 #[test]
+fn the_kind_of_a_machine_is_fixed() {
+    let (dir, client) = daemon();
+    client.machine_start("plain", spec()).unwrap();
+    let durable = read_marker(dir.path(), "plain");
+
+    assert_eq!(
+        error_message(client.machine_start("plain", ephemeral(spec()))),
+        "machine plain is not ephemeral; run `mchn delete plain && mchn start plain --ephemeral` to delete it and start it again as ephemeral, or pick another name"
+    );
+    assert_eq!(read_marker(dir.path(), "plain"), durable);
+
+    client
+        .machine_start("scratch-kind", ephemeral(spec()))
+        .unwrap();
+    let one_off = read_marker(dir.path(), "scratch-kind");
+
+    assert_eq!(
+        error_message(client.machine_start("scratch-kind", spec())),
+        "machine scratch-kind is ephemeral; pass `--ephemeral`, or run `mchn stop scratch-kind` to discard it"
+    );
+    assert_eq!(read_marker(dir.path(), "scratch-kind"), one_off);
+}
+
+#[test]
+fn a_dead_ephemeral_machine_is_replaced() {
+    let (dir, client) = daemon();
+    // The fake reports every name that starts with `dead` failed.
+    let record = ephemeral(pin(spec(), &format!("sha256:{}", "a".repeat(64))));
+    fs::create_dir_all(dir.path().join("machines")).unwrap();
+    fs::write(
+        common::marker(dir.path(), "dead-scratch"),
+        marker_text(&record),
+    )
+    .unwrap();
+
+    let started = client.machine_start("dead-scratch", ephemeral(spec()));
+
+    assert!(
+        matches!(started, Ok(MachineStart::Started(_))),
+        "{started:?}"
+    );
+    // Deleted, then booted new: a boot with `update` and `power_on` would reuse its disk.
+    assert_eq!(common::calls("dead-scratch"), ["delete", "start"]);
+    // The new machine's image is pinned again: the fake gives `f` 64 times.
+    assert_eq!(spec_in(dir.path(), "dead-scratch"), ephemeral(pinned()));
+}
+
+#[test]
 fn a_record_that_cannot_be_read_refuses_start() {
     let (dir, client) = daemon();
 
@@ -912,6 +960,19 @@ fn stop_keeps_the_machine_and_its_record() {
 }
 
 #[test]
+fn an_ephemeral_stop_deletes_the_machine() {
+    let (dir, client) = daemon();
+    client.machine_start("scratch", ephemeral(spec())).unwrap();
+
+    let stopped = client.machine_stop("scratch").unwrap();
+
+    assert_eq!(stopped, MachineStop::Deleted);
+    assert!(!common::marker(dir.path(), "scratch").exists());
+    // A stop that only powered it off would keep the disk of a one-off machine.
+    assert_eq!(common::calls("scratch"), ["start", "delete"]);
+}
+
+#[test]
 fn stop_rejects_invalid_names() {
     let (_dir, client) = daemon();
 
@@ -1173,7 +1234,12 @@ fn lists_machines_sorted_by_name() {
 
     let list = client.machine_list().unwrap();
 
-    assert_eq!(list, vec![running("alpha"), running("beta")]);
+    // Each row carries its record's spec, its image pinned.
+    let row = |name: &str| MachineStatus {
+        status: running(name),
+        marker: Some(pinned()),
+    };
+    assert_eq!(list, vec![row("alpha"), row("beta")]);
 }
 
 #[test]
@@ -1191,25 +1257,47 @@ fn list_reports_in_flight_dead_and_unknown_machines() {
 
     let list = client.machine_list().unwrap();
 
-    let row = |name: &str, state| Status {
-        name: name.to_string(),
-        state,
-        pid: None,
+    let row = |name: &str, state, spec| MachineStatus {
+        status: Status {
+            name: name.to_string(),
+            state,
+            pid: None,
+        },
+        marker: Some(spec),
     };
-    // `flaky`'s engine error becomes an `unknown` row, so the other rows still show.
+    // `flaky`'s engine error becomes an `unknown` row, so the other rows still show. Every row
+    // carries its record's spec: `slow`'s boot wrote its record before the engine call.
     assert_eq!(
         list,
         vec![
-            row("dead", State::Failed),
-            row("flaky", State::Unknown),
-            row("frozen", State::Paused),
-            row("ghost", State::Unknown),
-            row("slow", State::Starting),
+            row("dead", State::Failed, marker_spec()),
+            row("flaky", State::Unknown, marker_spec()),
+            row("frozen", State::Paused, marker_spec()),
+            row("ghost", State::Unknown, marker_spec()),
+            row("slow", State::Starting, pinned()),
         ]
     );
 
     let started = boot.join().unwrap().unwrap();
     assert_eq!(started, MachineStart::Started(running("slow")));
+}
+
+#[test]
+fn a_record_that_does_not_parse_is_still_listed() {
+    let (dir, client) = daemon();
+    write_marker(dir.path(), "garbled-list");
+    fs::write(common::marker(dir.path(), "garbled-list"), "not a record\n").unwrap();
+
+    let list = client.machine_list().unwrap();
+
+    // The engine's status, and no spec: the record has none to give.
+    assert_eq!(
+        list,
+        vec![MachineStatus {
+            status: running("garbled-list"),
+            marker: None,
+        }]
+    );
 }
 
 #[test]
@@ -1343,7 +1431,9 @@ fn records_survive_a_restart() {
 
     let list = client.machine_list().unwrap();
 
-    assert_eq!(list, vec![running("alpha")]);
+    // The row is what counts here; the list tests check its spec.
+    let statuses: Vec<Status> = list.into_iter().map(|row| row.status).collect();
+    assert_eq!(statuses, vec![running("alpha")]);
     assert_eq!(client.machine_stop("alpha").unwrap(), MachineStop::Stopped);
     assert_eq!(power_in(dir.path(), "alpha"), "off");
 }
@@ -1401,6 +1491,25 @@ fn forced_shutdown_tears_machines_down() {
     assert!(out.ends_with("\nstopped\n"), "{out}");
     assert_eq!(power_in(dir.path(), "alpha"), "off");
     assert_eq!(power_in(dir.path(), "beta"), "off");
+}
+
+#[test]
+fn forced_shutdown_deletes_an_ephemeral_machine() {
+    let (dir, client, daemon) = daemon_with_thread();
+    client
+        .machine_start("scratch-down", ephemeral(spec()))
+        .unwrap();
+    client.machine_start("kept-down", spec()).unwrap();
+
+    client.shutdown(true).unwrap();
+
+    let (result, out) = daemon.join().unwrap();
+    result.unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("\ndeleted machine scratch-down\n"), "{out}");
+    assert!(out.contains("\nstopped machine kept-down\n"), "{out}");
+    assert!(!common::marker(dir.path(), "scratch-down").exists());
+    assert_eq!(power_in(dir.path(), "kept-down"), "off");
 }
 
 #[test]
@@ -1739,6 +1848,20 @@ fn spec() -> Spec {
 /// fake engine's digest.
 fn pinned() -> Spec {
     pin(spec(), &format!("sha256:{}", "f".repeat(64)))
+}
+
+/// `spec` for an ephemeral machine, as `mchn start --ephemeral` sends it.
+fn ephemeral(spec: Spec) -> Spec {
+    Spec {
+        ephemeral: true,
+        ..spec
+    }
+}
+
+/// The spec `MARKER` holds under `[spec]`.
+fn marker_spec() -> Spec {
+    let mut marker: toml::Table = MARKER.parse().unwrap();
+    marker.remove("spec").unwrap().try_into().unwrap()
 }
 
 /// `spec` with its image chosen, as `mchn start --image` sends it.

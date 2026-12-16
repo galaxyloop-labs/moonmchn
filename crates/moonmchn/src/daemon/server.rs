@@ -17,7 +17,7 @@ use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use crate::daemon::api::{Reply, Request, Status};
+use crate::daemon::api::{MachineStop, Reply, Request, Status};
 use crate::daemon::machines::Machines;
 use crate::daemon::{decider, egress, instance, log, state};
 use crate::machine::Engine;
@@ -302,13 +302,18 @@ async fn drain(handlers: &mut JoinSet<io::Result<()>>, timeout: Duration, out: &
 }
 
 /// Stops every machine that is not stopped already within `timeout`, writing one line per
-/// machine it stops to `out`.
+/// machine it stops or deletes to `out`: `stopped machine <name>` for a durable machine, and
+/// `deleted machine <name>` for an ephemeral one.
 async fn stop_machines<E: Engine>(machines: &Machines, timeout: Duration, out: &mut impl Write) {
     match machines.stop_all::<E>(timeout).await {
         Ok(outcomes) => {
             for (name, outcome) in outcomes {
                 drop(match outcome {
-                    Ok(()) => writeln!(out, "stopped machine {name}"),
+                    Ok(MachineStop::Deleted) => writeln!(out, "deleted machine {name}"),
+                    // `stop_all` skips a stopped machine, so `NotRunning` never comes back.
+                    Ok(MachineStop::Stopped | MachineStop::NotRunning) => {
+                        writeln!(out, "stopped machine {name}")
+                    }
                     Err(e) => writeln!(out, "failed to stop machine {name}: {e}"),
                 });
             }

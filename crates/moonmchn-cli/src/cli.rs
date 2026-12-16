@@ -47,6 +47,9 @@ pub(crate) enum MachineCommand {
         /// that exists keeps its own image, and a new one boots the default
         #[arg(long)]
         image: Option<String>,
+        /// Create a one-off machine: its stop deletes it
+        #[arg(long)]
+        ephemeral: bool,
     },
     /// Stop a machine; its disk stays for the next start
     Stop {
@@ -250,7 +253,18 @@ mod tests {
 
         assert!(matches!(
             cli.command,
-            Command::Machine(MachineCommand::Start { name, image: None }) if name == "x"
+            Command::Machine(MachineCommand::Start { name, image: None, ephemeral: false })
+                if name == "x"
+        ));
+    }
+
+    #[test]
+    fn parses_machine_start_with_ephemeral() {
+        let cli = Cli::try_parse_from(["mchn", "start", "x", "--ephemeral"]).unwrap();
+
+        assert!(matches!(
+            cli.command,
+            Command::Machine(MachineCommand::Start { name, ephemeral: true, .. }) if name == "x"
         ));
     }
 
@@ -260,7 +274,7 @@ mod tests {
 
         assert!(matches!(
             cli.command,
-            Command::Machine(MachineCommand::Start { name, image: Some(image) })
+            Command::Machine(MachineCommand::Start { name, image: Some(image), .. })
                 if name == "x" && image == "./guest.tar"
         ));
     }

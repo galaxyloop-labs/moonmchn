@@ -155,14 +155,14 @@ impl Client {
         )
     }
 
-    /// List the machines that the daemon knows about.
+    /// List the machines that the daemon knows about, each with the spec its record holds.
     ///
     /// # Errors
     ///
     /// Returns [`Error::DaemonRequest`] if the daemon rejects the request.
     /// Returns [`Error::DaemonNotRunning`] if no daemon answers, and other errors if the
     /// request or its reply fails. The variants of [`Error`] describe each case.
-    pub fn machine_list(&self) -> Result<Vec<machine::Status>> {
+    pub fn machine_list(&self) -> Result<Vec<MachineStatus>> {
         self.request(&Request::MachineList {}, self.reply_timeout)
     }
 

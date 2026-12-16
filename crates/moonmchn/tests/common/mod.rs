@@ -214,8 +214,10 @@ impl Machine for FakeMachine {
             "halting" => State::Stopping,
             // `broken` fails `power_on`. `lost` is gone from the engine, as the adapter reports
             // a machine the engine no longer holds: it fails `update`, and `delete` with
-            // `MachineNotFound`.
-            "wreck" | "dead" | "broken" | "lost" => State::Failed,
+            // `MachineNotFound`. Every name that starts with `dead`, such as `dead-scratch`,
+            // is failed too, so a test can take a dead machine's name of its own.
+            "wreck" | "broken" | "lost" => State::Failed,
+            name if name.starts_with("dead") => State::Failed,
             "frozen" => State::Paused,
             // Powered off with its disk kept. Each test takes a name of its own, such as
             // `dormant-delete`, since the calls it checks are logged by name. `picky` fails

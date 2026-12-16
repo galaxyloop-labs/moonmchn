@@ -490,10 +490,10 @@ closes.
 | `{"shutdown":{"force":false}}` | `{"done":null}`, then the daemon exits; or the refusal below |
 | `{"shutdown":{"force":true}}` | `{"done":null}`, then the daemon stops every machine and exits |
 | `{"machine_start":{"name":"x","spec":{"image":{"name":"…","chosen":true},…,"egress":{"allow":["*"],"deny":[]}}}}` | `{"done":{"started":{"name":"x","state":"running","pid":4242}}}`, or `already_running` in place of `started` |
-| `{"machine_stop":{"name":"x"}}` | `{"done":"stopped"}` or `{"done":"not_running"}` |
+| `{"machine_stop":{"name":"x"}}` | `{"done":"stopped"}`, `{"done":"deleted"}` for an ephemeral machine, or `{"done":"not_running"}` |
 | `{"machine_delete":{"name":"x","force":false}}` | `{"done":"deleted"}` or `{"done":"not_found"}` |
 | `{"machine_status":{"name":"x"}}` | `{"done":{"status":{"name":"x","state":"running","pid":4242},"marker":{"image":{"name":"…","digest":"sha256:…"},…}}}`: `marker` holds the spec from the machine's marker, never its token |
-| `{"machine_list":{}}` | `{"done":[{"name":"x","state":"running","pid":4242}]}` |
+| `{"machine_list":{}}` | `{"done":[{"status":{"name":"x","state":"running","pid":4242},"marker":{"ephemeral":true,"image":{…},…}}]}`: one row per machine, shaped as `machine_status`'s reply, its `marker` `null` when the record cannot be read |
 | `{"machine_resolve":{"name":"x"}}` | `{"done":null}`, or `{"error":{"message":"machine x not found"}}`, or `machine x is starting` |
 | any other line | `{"error":{"message":"invalid request: …"}}` |
 
@@ -504,7 +504,8 @@ after `error: `, such as
 `machine_start` carries the machine's spec, built from `config.toml`, so a request
 may hold up to 64 KiB. Its image's `chosen` is `true` when `--image` named the image,
 and left out otherwise, which means `false`: an image not chosen boots a new machine
-only, and a machine that exists boots its own (see [Images](#images)).
+only, and a machine that exists boots its own (see [Images](#images)). The spec's
+`ephemeral` is `true` for `--ephemeral`, and left out otherwise, which means `false`.
 
 `nc -U` works as a client:
 
@@ -528,11 +529,13 @@ daemon the same way:
    stuck in an engine call, is left behind, and the daemon logs
    `gave up waiting for <n> request(s) after 300s`.
 3. It stops every machine whose record does not say `off`, as `mchn stop` does:
-   each powers off and keeps its disk, and its record turns `off`. A stopped machine
+   each powers off and keeps its disk, and its record turns `off`, while an
+   ephemeral machine is deleted with its disk and its record. A stopped machine
    gets no engine call and no line. Before each stop it announces the stop inside
    the machine, with the reason `the Moon MCHN daemon is stopping`, and ends its
    sessions (see [Lifecycle](#lifecycle)), which adds at most 5 seconds. It writes
-   `stopped machine <name>` or `failed to stop machine <name>: <error>` to its log
+   `stopped machine <name>`, `deleted machine <name>` for an ephemeral machine, or
+   `failed to stop machine <name>: <error>` to its log
    for each, or `failed to list machines: <error>` when it cannot read the
    records. The stops are bounded to 5 minutes as well. A machine whose stop has
    not finished by then, or whose start, stop or delete was still running when step 2
@@ -702,7 +705,11 @@ The machine commands, `mchn start`, `stop`, `delete`, `status`, `list`, `exec` a
 |---|---|---|
 | `mchn start x` | `Machine x started (pid N)`, or `Machine x already running (pid N)`; a machine that exists boots its own image | 0 |
 | `mchn start x --image <image>` | the same, booting that image, which a machine that exists must have been created from; see [Images](#images) | 0 |
+| `mchn start x --ephemeral` | the same, for a one-off machine that its stop deletes; see [Lifecycle](#lifecycle) | 0 |
+| `mchn start x --ephemeral`, for a durable machine | ``error: machine x is not ephemeral; run `mchn delete x && mchn start x --ephemeral` to delete it and start it again as ephemeral, or pick another name`` | 1 |
+| `mchn start x`, for an ephemeral machine | ``error: machine x is ephemeral; pass `--ephemeral`, or run `mchn stop x` to discard it`` | 1 |
 | `mchn stop x`, for a running machine | `Machine x stopped`; its disk stays for the next start | 0 |
+| `mchn stop x`, for an ephemeral machine, in any state | `Machine x stopped and deleted`; its disk and its record are gone | 0 |
 | `mchn stop x`, for a stopped machine or an unknown name | `Machine x not running`; the engine is not asked | 0 |
 | `mchn stop x`, for a paused machine, under smolmachines | `error: the engine failed: …`, the engine's refusal; see [Lifecycle](#lifecycle) | 1 |
 | `mchn delete x`, for a machine the engine reports stopped or failed | `Machine x deleted` | 0 |
@@ -712,7 +719,7 @@ The machine commands, `mchn start`, `stop`, `delete`, `status`, `list`, `exec` a
 | `mchn delete x --force` | the stop announcement inside the machine, then `Machine x deleted`; the engine is not asked | 0 |
 | `mchn status x` | `running (pid N)`, `starting`, `stopping`, `deleting`, `paused`, `stopped`, `failed` or `unknown` | 0 |
 | `mchn status --extended x` | the block below | 0 |
-| `mchn list` | one `x  running (pid N)` line per machine, sorted by name; nothing when there are none | 0 |
+| `mchn list` | one `x  running (pid N)` line per machine, sorted by name, with `  ephemeral` after an ephemeral machine's state; nothing when there are none | 0 |
 | `mchn exec x -- <command>…` | whatever the command prints; see [Sessions](#sessions) | the command's |
 | `mchn shell x` | a login shell as uid 1000, `moonmchn` in the official image, in the image's `WORKDIR` | the shell's |
 | `mchn status x`, `mchn exec x` or `mchn shell x` for an unknown name | `error: machine x not found` | 1 |
@@ -769,7 +776,8 @@ moment between a boot claiming the name and writing its record.
 
 `mchn start` reads `config.toml` (see [Directories](#directories)) and sends it
 with the request; the daemon reads no user files. Every machine starts from that
-one configuration; the name and `--image` are the only per-machine inputs.
+one configuration; the name, `--image` and `--ephemeral` are the only per-machine
+inputs.
 
 ### Images
 
@@ -859,7 +867,7 @@ command's. `shell` opens a login shell, `sh -l`, with a terminal.
 
 ### Lifecycle
 
-A machine keeps its disk until `mchn delete`: `mchn stop` powers it off and keeps
+A machine, durable by default, keeps its disk until `mchn delete`: `mchn stop` powers it off and keeps
 its disk and its record, and the next `mchn start` boots it again with that disk.
 That start keeps the machine's image, the one it was created from (see
 [Images](#images)), and takes everything else from the request: the mounts, the
@@ -875,6 +883,17 @@ machine is: `mchn start` reports the engine's refusal,
 `mediated egress: this machine requires an external interceptor on every start`,
 `mchn stop` reports the engine's refusal to stop a machine with saved execution, and
 `mchn delete --force` discards the machine.
+
+`mchn start x --ephemeral` creates a one-off machine instead: any stop ends it,
+`mchn stop`, `daemon stop --force` or `SIGTERM`, deleting the machine with its
+disk and its record. Its kind is fixed when it is created: `mchn start` refuses
+`--ephemeral` for a durable machine, and refuses an ephemeral machine without it,
+so a start never drops a disk the user keeps, nor keeps one they meant to drop.
+`mchn stop` deletes an ephemeral machine in any state, and an ephemeral machine
+the engine reports stopped or failed, as a reboot leaves it, is never booted
+again: `mchn start x --ephemeral` deletes it and creates a new one in its place,
+its image resolved again. A record that cannot be read counts as durable: its
+machine is powered off with its disk kept.
 
 Every machine gets its egress token when it boots: the daemon draws it, writes it into
 the record before the engine starts the machine, and answers for it from then on (see
@@ -922,7 +941,8 @@ The daemon keeps one record per machine, `machines/<name>` in the state director
 holding the machine's spec as TOML: what `mchn start` asked for, the image as
 given included, with the digest it resolved to beside it (see [Images](#images)),
 and `chosen = true` when `--image` named it as the machine was created; a later
-start keeps that choice, whatever it sends.
+start keeps that choice, whatever it sends. An ephemeral machine's spec holds
+`ephemeral = true`; a durable one's holds no `ephemeral`.
 `mchn status --extended` prints that spec, as in the block above. A record:
 
 - is written before a new machine's first boot, and rewritten at each later start
@@ -930,7 +950,8 @@ start keeps that choice, whatever it sends.
 - is removed only once the engine confirms the machine is gone: `mchn delete`
   succeeded, or the engine has no such machine (only its own `vm not found` answer
   naming the machine counts), so a failing engine install keeps the record;
-  `mchn stop` keeps it, turned `off`;
+  `mchn stop` keeps it, turned `off`, except for an ephemeral machine, whose stop
+  removes it with the machine;
 - is removed by `mchn delete` without being read, so a record nothing else can read
   can still go; `mchn stop` powers the machine of an empty record, or of one that
   does not parse, off all the same, and leaves the record as it is;
@@ -1032,7 +1053,9 @@ published outside this repository, for `linux/arm64` and `linux/amd64`, and name
   them, and `mchn start <name>` boots each with its disk. Until then their records
   still say `on`: `daemon stop` counts them as running, and `mchn exec` and
   `mchn shell` resolve such a record and fail at the engine, with its message.
-  `mchn stop <name>` turns such a record `off`.
+  `mchn stop <name>` turns such a record `off`. An ephemeral machine's leftovers,
+  its disk included, stay until `mchn stop <name>` deletes them, or
+  `mchn start <name> --ephemeral` replaces them.
 - A private image cannot be resolved, since the daemon asks registries anonymously.
   Boot it by its digest, with the engine's registries file holding the credentials
   for the pull (see [Images](#images)).

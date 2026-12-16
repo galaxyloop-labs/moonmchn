@@ -83,6 +83,26 @@ pub enum Error {
         /// The image the request names, pinned to its digest when the request carries one.
         requested: String,
     },
+    /// A request for an ephemeral machine names a durable one. The kind is fixed at creation,
+    /// and a durable machine's disk is never discarded by a start: the user deletes it first,
+    /// or picks a name no machine has. The suggested delete has no `--force`, so a running
+    /// machine is refused and stopped by hand before its disk goes.
+    #[error(
+        "machine {name} is not ephemeral; run `mchn delete {name} && mchn start {name} --ephemeral` to delete it and start it again as ephemeral, or pick another name"
+    )]
+    MachineIsDurable {
+        /// The machine's name.
+        name: String,
+    },
+    /// A request for a durable machine names an ephemeral one. The kind is fixed at creation:
+    /// the user asks for it as it is, or stops it, which deletes it and frees the name.
+    #[error(
+        "machine {name} is ephemeral; pass `--ephemeral`, or run `mchn stop {name}` to discard it"
+    )]
+    MachineIsEphemeral {
+        /// The machine's name.
+        name: String,
+    },
     /// The engine reported the machine failed, and booting it as it is failed too: in
     /// `Machine::update` or in `Machine::power_on`.
     #[error("machine {name} failed to start: {message}; run `mchn delete {name}` to remove it")]

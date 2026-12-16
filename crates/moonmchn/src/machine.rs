@@ -222,12 +222,19 @@ impl fmt::Debug for Flow {
 /// A request may leave the image's digest out. The spec a machine's marker stores has its image
 /// pinned: a fresh boot fills the digest in.
 ///
-/// `Spec::default()` boots [`Image::default`], with no digest and not chosen, and leaves every
-/// other field at its own default. A request or a record still names the image: serde fills in
+/// `Spec::default()` boots [`Image::default`], with no digest and not chosen, on a durable
+/// machine, and leaves every other field at its own default. A request or a record still names the image: serde fills in
 /// only the fields marked `#[serde(default)]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
+    /// Whether the machine is ephemeral, a one-off machine: `mchn start --ephemeral`. Its stop
+    /// deletes it with its disk, and a start finds it dead and boots a new one in its place. A
+    /// durable machine, the default, keeps its disk until `mchn delete`. The kind is fixed at
+    /// creation: a request of the other kind is refused. The field is written only when
+    /// `true`, and comes first, since TOML writes a table's plain values ahead of its tables.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ephemeral: bool,
     /// The image to boot: its name as given at `machine start`, and the digest of the content
     /// it is pinned to.
     pub image: ImageSpec,
@@ -444,6 +451,25 @@ mod tests {
         // Test round-trip serialization and deserialization for None pid
         let deserialized_none_pid: Status = serde_json::from_str(&serialized_none_pid).unwrap();
         assert_eq!(deserialized_none_pid, status_none_pid);
+    }
+
+    #[test]
+    fn a_spec_prints_ephemeral_only_when_set() {
+        let ephemeral = Spec {
+            ephemeral: true,
+            ..Spec::default()
+        };
+
+        let text = ephemeral.to_toml().unwrap();
+
+        assert!(text.starts_with("ephemeral = true\n"), "{text}");
+        assert_eq!(toml::from_str::<Spec>(&text).unwrap(), ephemeral);
+
+        // A durable spec, the default, prints no `ephemeral`, and reads back durable.
+        let text = Spec::default().to_toml().unwrap();
+
+        assert!(!text.contains("ephemeral"), "{text}");
+        assert_eq!(toml::from_str::<Spec>(&text).unwrap(), Spec::default());
     }
 
     #[test]

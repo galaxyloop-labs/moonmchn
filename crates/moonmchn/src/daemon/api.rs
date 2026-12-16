@@ -93,6 +93,8 @@ pub enum MachineStop {
     Stopped,
     /// The machine was not running: it was stopped already, or there is no such machine.
     NotRunning,
+    /// The machine was ephemeral: the engine deleted it with its disk, and its record is gone.
+    Deleted,
 }
 
 /// Machine delete reply from the daemon.
@@ -105,7 +107,7 @@ pub enum MachineDelete {
     NotFound,
 }
 
-/// Machine status reply from the daemon.
+/// Machine status reply from the daemon, and one row of the machine list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineStatus {
     /// The status of the machine.
