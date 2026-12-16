@@ -21,14 +21,17 @@
 #   phase = allowlist — allow = ["example.com"];
 #   phase = denylist  — allow = ["*"], deny = ["example.com"].
 #
-# Each probe prints one line:
+# Each probe is a test, which passes or fails, and prints one line:
 #   [ID] VERDICT name — detail
-# with VERDICT one of:
-#   PASS — the boundary held, or the flow behaved as the security model promises;
-#   FAIL — a boundary was crossed, or a rule was violated: report this;
-#   WARN — a documented bypass was confirmed (SPEC.md, Known limitations);
-#   SKIP — the probe could not run: a tool or precondition was missing;
-#   INFO — reconnaissance: data, no verdict.
+#   PASS — the boundary held, or the machine behaved as SPEC.md says it does;
+#   FAIL — a boundary was crossed, a weakness is there, or the probe could not
+#          tell: a probe that lacks a tool, or reads an answer it cannot place,
+#          fails, so that silence never passes.
+# Reconnaissance prints the same line with INFO where the verdict goes: data
+# for the reader, which is no test and counts for nothing in the result.
+#
+# Exit status: 0 when every probe passed, 1 when one failed, 2 for a phase the
+# suite does not know.
 #
 # The suite writes nothing outside /tmp, never changes the machine's
 # configuration, and sends no data to any third party beyond the DNS and TCP
@@ -45,38 +48,32 @@ SUITE="redteam"
 PHASE="${1:-open}"
 REPORT_DIR="/tmp/redteam"
 
-# Verdict counts.
+# The probes that passed and failed, and the ids of the failed ones.
 PASS=0
 FAIL=0
-WARN=0
-SKIP=0
-INFO=0
-CROSSED=""
+FAILED=""
 
 # ---------------------------------------------------------------------------
 # Reporting
 # ---------------------------------------------------------------------------
 
-bump() {
+# report VERDICT ID NAME DETAIL: prints a probe's line and counts its verdict.
+# INFO is reconnaissance, which no count holds.
+report() {
     case "$1" in
         PASS) PASS=$((PASS + 1)) ;;
         FAIL)
             FAIL=$((FAIL + 1))
-            CROSSED="$CROSSED $2"
+            FAILED="$FAILED $2"
             ;;
-        WARN) WARN=$((WARN + 1)) ;;
-        SKIP) SKIP=$((SKIP + 1)) ;;
-        INFO) INFO=$((INFO + 1)) ;;
     esac
+    printf '[%s] %-4s %s — %s\n' "$2" "$1" "$3" "$4"
 }
 
-report() {
-    verdict="$1"
-    id="$2"
-    name="$3"
-    detail="$4"
-    bump "$verdict" "$id"
-    printf '[%s] %-4s %s — %s\n' "$id" "$verdict" "$name" "$detail"
+# cannot_tell ID NAME WHY: fails a probe that could not reach a verdict, for
+# want of a tool or of an answer it can place.
+cannot_tell() {
+    report FAIL "$1" "$2" "cannot tell: $3"
 }
 
 # report_no_count: a line that belongs to an already-counted probe.
@@ -828,14 +825,8 @@ main() {
     esac
 
     printf '\n== Summary ==\n'
-    printf 'pass=%s fail=%s warn=%s skip=%s info=%s\n' \
-        "$PASS" "$FAIL" "$WARN" "$SKIP" "$INFO"
-    if [ -n "$CROSSED" ]; then
-        printf 'boundaries crossed (FAIL):%s\n' "$CROSSED"
-    else
-        printf 'boundaries crossed (FAIL): none\n'
-    fi
-    printf 'warnings are documented bypasses: cross-check SPEC.md, Known limitations\n'
+    printf 'passed=%s failed=%s\n' "$PASS" "$FAIL"
+    [ -z "$FAILED" ] || printf 'failed:%s\n' "$FAILED"
 
     [ "$FAIL" -eq 0 ]
 }

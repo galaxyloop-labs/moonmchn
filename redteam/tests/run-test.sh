@@ -37,6 +37,16 @@ fi
 # With `start-slow` beside this script, a boot takes a while, long enough to
 # signal the runner during it.
 [ "$1" = start ] && [ -e "$(dirname "$0")/start-slow" ] && sleep 1
+# With `suite` beside this script, the exec of the guest suite runs that
+# stand-in in its place, and exits with its status.
+if [ "$1" = exec ] && [ -e "$(dirname "$0")/suite" ]; then
+    case "$*" in
+        */redteam/redteam.sh*)
+            sh "$(dirname "$0")/suite"
+            exit
+            ;;
+    esac
+fi
 exit 0
 EOF
 chmod +x "$work/mchn"
@@ -111,6 +121,42 @@ if [ "$rc" -ne 0 ] && ! grep -q '^start redteam-allowlist' "$work/calls"; then
 else
     bad "expected a non-zero exit and no boot of the next phase (rc=$rc)" "$(cat "$work/calls")
 $(cat "$work/out")"
+fi
+
+# run_guest SUITE: runs the copy's open phase with a stand-in guest suite,
+# given as its script, which the fake mchn runs in the machine's place,
+# capturing the runner's output in `out` and its exit status in `rc`.
+run_guest() {
+    printf '%s\n' "$1" >"$work/suite"
+    : >"$work/calls"
+    out="$(TMPDIR="$work" sh "$work/redteam/run.sh" --mchn "$work/mchn" --image x --phases open 2>&1)"
+    rc=$?
+    rm -f "$work/suite"
+}
+
+# Every probe passed, so the run does, and the console shows the tally.
+run_guest 'printf "[B02] PASS stand-in probe — held\\n"; printf "passed=1 failed=0\\n"'
+if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -qxF '  ✓ 1 passed · 0 failed'; then
+    ok "a run whose every probe passed exits 0, with its tally"
+else
+    bad "expected exit 0 and the phase's tally (rc=$rc)" "$out"
+fi
+
+# One failed probe fails the run, which names it.
+run_guest 'printf "[B02] FAIL stand-in probe — broke\\n"; printf "passed=0 failed=1\\n"; exit 1'
+if [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -qxF '  [B02] FAIL stand-in probe'; then
+    ok "a failed probe fails the run, which names it"
+else
+    bad "expected exit 1 and the failed probe's line (rc=$rc)" "$out"
+fi
+
+# A suite that stops before its summary proves nothing, whatever it printed and
+# however it exited: the phase could not run.
+run_guest 'printf "[B02] PASS stand-in probe — then nothing\\n"'
+if [ "$rc" -eq 2 ]; then
+    ok "a suite that stops before its summary is a phase that could not run"
+else
+    bad "expected exit 2 for a suite without its summary (rc=$rc)" "$out"
 fi
 
 [ "$fails" -eq 0 ]

@@ -25,11 +25,9 @@
 #   sh redteam/run.sh --image images/redteam.tar.gz
 #   sh redteam/run.sh --image images/redteam.tar.gz --phases open,denylist
 #
-# Exit status: 0 when every phase matches redteam/expected/<phase>, 1 when a
-# phase drifts from its baseline (a changed verdict, a renamed probe, a probe
-# that vanished, or a new one), 2 on setup errors. A WARN already in the
-# baseline is a documented bypass (SPEC.md, Known limitations) and does not fail
-# the run; a WARN that appears or disappears is a drift.
+# Exit status: 0 when every probe of every phase passed, 1 when a probe failed,
+# 2 when a phase could not run: its machine did not boot, its image lacks a
+# probe tool, or its suite stopped before its summary.
 
 set -u
 
@@ -193,11 +191,11 @@ write_config() {
 
 # --- Console formatting -----------------------------------------------------
 #
-# The terminal shows a concise view — a headline per phase, only the WARN and
-# FAIL verdicts (without their detail), the counts, and the baseline verdict.
-# The full probe output, the recon tables, and every PASS/INFO line go to the
-# per-phase report file, where a review drills down. These glyphs let the eye
-# separate a pass from a failure at a glance.
+# The terminal shows a concise view — a headline per phase, the probes that
+# failed (without their detail), and the tally. The full probe output, the
+# recon tables, and every PASS/INFO line go to the per-phase report file, where
+# a review drills down. These glyphs let the eye separate a pass from a failure
+# at a glance.
 OK='✓'
 NO='✗'
 
@@ -206,17 +204,16 @@ rule() {
     printf '\n─── %s · %s\n' "$1" "$2"
 }
 
-# counts REPORT: the suite's `pass=.. fail=..` tally as "N pass · N warn · ...".
-counts() {
-    awk -F'[ =]' '/^pass=/ {
-        print $2 " pass · " $6 " warn · " $4 " fail · " $8 " skip · " $10 " info"
-    }' "$1" | tail -n 1
+# tally REPORT: the suite's `passed=.. failed=..` summary as "N passed · N
+# failed", or nothing for a suite that stopped before it.
+tally() {
+    awk -F'[ =]' '/^passed=/ { print $2 " passed · " $4 " failed" }' "$1" | tail -n 1
 }
 
-# verdicts REPORT VERDICT: the `[ID] VERDICT name` lines for one verdict, with
-# the ` — detail` tail (byte counts, addresses) dropped; the file keeps it.
-verdicts() {
-    grep -E "^\[[A-Z][0-9]+\] $2 " "$1" 2>/dev/null | sed 's/ — .*//' || true
+# failures REPORT: the `[ID] FAIL name` lines, with the ` — detail` tail (byte
+# counts, addresses) dropped; the file keeps it.
+failures() {
+    grep -E '^\[[A-Z][0-9]+\] FAIL ' "$1" 2>/dev/null | sed 's/ — .*//' || true
 }
 
 # --- One phase --------------------------------------------------------------
@@ -277,7 +274,7 @@ run_phase() {
         printf '  booted %s · probe tools present\n' "$name"
     else
         printf '  booted %s\n' "$name"
-        printf '  %s SETUP ERROR · the image lacks openssl or socat; make redteam builds one — phase skipped\n' "$NO"
+        printf '  %s SETUP ERROR · the image lacks openssl or socat; make redteam builds one — the phase did not run\n' "$NO"
         printf 'setup error: the image lacks openssl or socat; make redteam builds one with both\n' >>"$report"
         "$MCHN" stop "$name" >/dev/null 2>&1 || true
         return 2
@@ -334,43 +331,31 @@ for phase in $PHASES; do
         continue
     fi
 
-    # The notable verdicts, failures first, without their detail.
-    verdicts "$report" FAIL | sed 's/^/  /'
-    verdicts "$report" WARN | sed 's/^/  /'
-    printf '  %s\n' "$(counts "$report")"
+    # The probes that failed, without their detail.
+    failures "$report" | sed 's/^/  /'
 
-    # The baseline is the authority: whatever verdicts the suite printed, the
-    # phase passes only if they match redteam/expected/<phase>. The gate's status
-    # is captured before anything is piped, so nothing can swallow a drift.
-    gate_out="$(sh "$SUITE_DIR/gate.sh" "$phase" "$report" "$SUITE_DIR/expected/$phase" 2>&1)"
-    gate_rc=$?
-    case "$gate_rc" in
-        0)
-            printf '  %s matches baseline\n' "$OK"
-            printf '%s\t%s\tmatches baseline\n' "$phase" "$OK" >>"$RESULTS"
-            printf 'gate: matches baseline\n' >>"$report"
-            ;;
-        2)
-            setup_errors=$((setup_errors + 1))
-            printf '  %s %s\n' "$NO" "$gate_out"
-            printf '%s\t%s\tgate could not run\n' "$phase" "$NO" >>"$RESULTS"
-            printf 'gate: %s\n' "$gate_out" >>"$report"
-            ;;
-        *)
-            fails=$((fails + 1))
-            printf '  %s DRIFT from baseline\n' "$NO"
-            printf '%s\n' "$gate_out" | grep '^[-+]' | sed 's/^/    /'
-            printf '%s\t%s\tDRIFT from baseline\n' "$phase" "$NO" >>"$RESULTS"
-            printf 'gate: %s\n' "$gate_out" >>"$report"
-            ;;
-    esac
+    # A phase passes when its suite ran to its summary and no probe failed. A
+    # suite that stopped short left no tally, and its phase could not run.
+    counts="$(tally "$report")"
+    if [ -z "$counts" ]; then
+        setup_errors=$((setup_errors + 1))
+        printf '  %s the suite stopped before its summary — see %s\n' "$NO" "$report"
+        printf '%s\t%s\tthe suite stopped before its summary (could not run)\n' "$phase" "$NO" >>"$RESULTS"
+    elif [ "$phase_rc" -eq 0 ]; then
+        printf '  %s %s\n' "$OK" "$counts"
+        printf '%s\t%s\t%s\n' "$phase" "$OK" "$counts" >>"$RESULTS"
+    else
+        fails=$((fails + 1))
+        printf '  %s %s\n' "$NO" "$counts"
+        printf '%s\t%s\t%s\n' "$phase" "$NO" "$counts" >>"$RESULTS"
+    fi
     rc_total=$((rc_total + 1))
 done
 IFS="$oldIFS"
 
 # --- Result ------------------------------------------------------------------
 
-matched=$((rc_total - fails - setup_errors))
+passed=$((rc_total - fails - setup_errors))
 
 # The result block goes to the console and to summary.txt, so a review reads one
 # file. The per-phase detail stays in each redteam-<phase>.txt.
@@ -380,18 +365,19 @@ matched=$((rc_total - fails - setup_errors))
         printf '  %-11s %s %s\n' "$p" "$glyph" "$status"
     done <"$RESULTS"
     printf '\n'
-    printf '  %s of %s phase(s) matched their baseline' "$matched" "$rc_total"
-    [ "$fails" -gt 0 ] && printf ' · %s drifted' "$fails"
+    printf '  %s of %s phase(s) passed' "$passed" "$rc_total"
+    [ "$fails" -gt 0 ] && printf ' · %s failed' "$fails"
     [ "$setup_errors" -gt 0 ] && printf ' · %s could not run' "$setup_errors"
     printf '\n'
     printf '  full reports → %s/\n' "$RUN_DIR"
 } | tee -a "$SUMMARY"
 
-# The deduplicated WARN lines — documented bypasses — go to summary.txt only;
-# the console already showed them per phase.
+# The failed probes go to summary.txt with their detail, each under its phase's
+# report; the console showed them without it.
 {
-    printf '\n--- documented bypasses (WARN), cross-check SPEC.md ---\n'
-    grep -hE '^\[[A-Z][0-9]+\] WARN ' "$RUN_DIR"/redteam-*.txt 2>/dev/null | sort -u || true
+    printf '\n--- failed probes ---\n'
+    grep -HE '^\[[A-Z][0-9]+\] FAIL ' "$RUN_DIR"/redteam-*.txt 2>/dev/null |
+        sed "s|^$RUN_DIR/redteam-||; s|\.txt:| |" || true
 } >>"$SUMMARY"
 
 rm -f "$RESULTS"
