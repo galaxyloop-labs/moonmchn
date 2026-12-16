@@ -9,8 +9,8 @@
 #   denylist   allow = ["*"], deny = ["example.com"] (a hostname in deny)
 #
 # The runner never touches your real configuration or your running machines:
-# everything lives under a temporary MOONMCHN_HOME, removed at the end unless
-# --keep.
+# everything lives under a temporary MOONMCHN_HOME, removed at the end with the
+# machines it booted, unless --keep.
 #
 # Usage:
 #   sh redteam/run.sh [--phases open,allowlist,denylist] [--keep]
@@ -117,14 +117,46 @@ CONFIG="$HOME_DIR/config.toml"
 
 # shellcheck disable=SC2329  # invoked indirectly by the trap below
 cleanup() {
+    # `mchn stop` keeps a machine's disk, and removing the home drops the records
+    # alone: a machine left in the engine would refuse the next run's start of its
+    # name. So every machine this home holds is deleted, unless --keep keeps them
+    # for poking.
+    #
+    # A delete refuses a machine an operation still holds, such as a boot an
+    # interrupt cut short. Stopping the daemon first waits for that boot and
+    # powers every machine off; a daemon started anew then deletes them all. It
+    # reads the records, so this also reaches the machines of a daemon that died.
+    leftovers=0
     "$MCHN" daemon stop --force >/dev/null 2>&1 || true
-    if [ "$KEEP" -eq 1 ]; then
-        printf 'kept the isolated home: %s\n' "$HOME_DIR"
-    else
-        rm -rf "$HOME_DIR"
+    if [ "$KEEP" -eq 0 ] && [ "$DAEMON_STARTED" -eq 1 ]; then
+        if "$MCHN" daemon start >/dev/null 2>&1 && machines="$("$MCHN" list 2>/dev/null)"; then
+            for machine in $(printf '%s\n' "$machines" | awk '{ print $1 }'); do
+                "$MCHN" delete "$machine" --force >/dev/null 2>&1 || leftovers=1
+            done
+        else
+            leftovers=1
+        fi
+        "$MCHN" daemon stop --force >/dev/null 2>&1 || true
     fi
+    if [ "$KEEP" -eq 0 ] && [ "$leftovers" -eq 0 ]; then
+        rm -rf "$HOME_DIR"
+        return
+    fi
+    # The records are the way back to the machines left in the engine.
+    if [ "$KEEP" -eq 1 ]; then
+        printf 'kept the isolated home and its machines: %s\n' "$HOME_DIR"
+    else
+        printf 'could not delete every machine; kept the isolated home: %s\n' "$HOME_DIR" >&2
+    fi
+    printf 'delete the machines with: MOONMCHN_HOME=%s mchn daemon start, then mchn delete <name>\n' "$HOME_DIR" >&2
 }
-trap cleanup EXIT INT TERM
+# Set once the daemon has started: before that, no machine can exist.
+DAEMON_STARTED=0
+# A trapped signal resumes the script once its handler returns, so a signal
+# exits instead, and the exit runs the cleanup once.
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # --- Configuration ---------------------------------------------------------
 
@@ -279,6 +311,7 @@ printf '  reports  %s\n' "$RUN_DIR"
     printf '  %s daemon failed to start — see %s\n' "$NO" "$SUMMARY"
     exit 2
 }
+DAEMON_STARTED=1
 
 fails=0
 setup_errors=0

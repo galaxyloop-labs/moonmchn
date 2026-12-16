@@ -28,6 +28,16 @@ cp "$RUNNER" "$work/redteam/run.sh"
 cat >"$work/mchn" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >>"$(dirname "$0")/calls"
+# The isolated daemon holds one machine, as a run leaves its phase's machine.
+# With `list-fails` beside this script, it cannot list its machines.
+if [ "$1" = list ]; then
+    [ -e "$(dirname "$0")/list-fails" ] && exit 1
+    printf 'redteam-open  stopped\n'
+fi
+# With `start-slow` beside this script, a boot takes a while, long enough to
+# signal the runner during it.
+[ "$1" = start ] && [ -e "$(dirname "$0")/start-slow" ] && sleep 1
+exit 0
 EOF
 chmod +x "$work/mchn"
 
@@ -42,6 +52,65 @@ if [ "$rc" -eq 2 ] && [ -z "$others" ]; then
 else
     bad "expected exit 2 and no mchn command past 'version' (rc=$rc)" "$others
 $out"
+fi
+
+# `mchn stop` keeps a machine's disk, and removing the isolated home drops the
+# records alone: a machine left in the engine would refuse the next run's start
+# of its name. A delete refuses a machine an operation still holds, such as a
+# boot that an interrupt cut short, so the cleanup first stops the daemon, which
+# waits for that boot, then deletes every machine a daemon started anew lists.
+: >"$work/calls"
+out="$(sh "$work/redteam/run.sh" --mchn "$work/mchn" --image x --phases open 2>&1)"
+cleanup_calls="$(sed -n '/^start redteam-open/,$p' "$work/calls" | grep -v '^start redteam-open' |
+    grep -v '^exec ' | grep -v '^stop redteam-open$')"
+expected="daemon stop --force
+daemon start
+list
+delete redteam-open --force
+daemon stop --force"
+if [ "$cleanup_calls" = "$expected" ]; then
+    ok "the cleanup stops the daemon, then deletes the machines a restarted daemon lists"
+else
+    bad "expected the cleanup's calls in this order:
+$expected" "got:
+$cleanup_calls
+$out"
+fi
+
+# A cleanup that cannot list the machines leaves them in the engine: the home,
+# whose records lead back to them, stays.
+: >"$work/list-fails"
+out="$(sh "$work/redteam/run.sh" --mchn "$work/mchn" --image x --phases open 2>&1)"
+rm -f "$work/list-fails"
+kept="$(printf '%s\n' "$out" | sed -n 's/^could not delete every machine; kept the isolated home: //p')"
+if [ -n "$kept" ] && [ -d "$kept" ]; then
+    ok "a cleanup that cannot list the machines keeps the isolated home"
+else
+    bad "expected the isolated home kept, and named" "$out"
+fi
+[ -n "$kept" ] && rm -rf "$kept"
+
+# A signal ends the run after its cleanup: a runner that carried on would boot
+# the next phase against the daemon the cleanup stopped. TERM stands in for
+# Ctrl-C, which a shell started in the background ignores.
+: >"$work/calls"
+: >"$work/start-slow"
+sh "$work/redteam/run.sh" --mchn "$work/mchn" --image x --phases open,allowlist >"$work/out" 2>&1 &
+runner=$!
+tries=0
+until grep -q '^start redteam-open' "$work/calls" || [ "$tries" -ge 50 ]; do
+    sleep 0.1
+    tries=$((tries + 1))
+done
+kill -TERM "$runner"
+wait "$runner"
+rc=$?
+rm -f "$work/start-slow"
+if [ "$rc" -ne 0 ] && ! grep -q '^start redteam-allowlist' "$work/calls"; then
+    ok "a signal ends the run after its cleanup"
+else
+    bad "expected a non-zero exit and no boot of the next phase (rc=$rc)" "$(cat "$work/calls")
+$(cat "$work/out")"
 fi
 
 [ "$fails" -eq 0 ]

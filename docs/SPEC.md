@@ -101,7 +101,7 @@ Detection reports host capabilities, not a verified guest graphics stack. Linux
 GPU graphics still needs virglrenderer and Vulkan drivers; CUDA needs the NVIDIA
 CUDA driver library and the guest shim. smolvm 1.20.2 CUDA remoting is experimental
 Driver-API support, not general CUDA Runtime/PyTorch support. Also, the Rust SDK
-1.29.1 retains `resources.cuda` and `resources.gpu_vram_mib` in `MachineConfig`
+1.36.1 retains `resources.cuda` and `resources.gpu_vram_mib` in `MachineConfig`
 but does not currently forward them as `--cuda` and `--gpu-vram` during local
 creation. Detection and serialization do not fix these upstream launch
 limitations; both are marked `FIXME` in the `moonmchn-smolmachines` adapter.
@@ -140,14 +140,16 @@ deny = []
 ```
 
 To configure mounts, replace the top-level `mounts = []` with `[[mounts]]`
-sections containing `source`, `target`, and `read_only`. Host mounts are
-local-only; a source starting with `s3://`, `gs://`, `r2://` or `rclone://`
-denotes a remote volume.
-Every other source is a host directory and must be an absolute path:
-`mchn start` rejects a relative one, because the engine would resolve it
-against the daemon's working directory, wherever `daemon start` ran.
+sections containing `source`, `target`, and `read_only`. Every source is a host
+directory and must be an absolute path: `mchn start` rejects a relative one,
+because the engine would resolve it against the daemon's working directory,
+wherever `daemon start` ran. Moon MCHN mounts no remote source, and a URL such
+as `s3://bucket/prefix` is no absolute path, so `mchn start` rejects it too.
 A host mount is a live view of that directory, so the guest reads the host's
-own files, and writes them unless the mount is `read_only`.
+own files, and writes them unless the mount is `read_only`. At each start the
+daemon resolves every source to its real path, following symbolic links, and the
+record holds that path, as the engine does. A source that does not exist is
+refused: `failed to access <path>`, naming the source as written.
 
 `[egress]` decides which hosts a machine's guest may reach (see [Egress](#egress)),
 with two lists of patterns, `allow` and `deny`. A pattern is one of:
@@ -217,18 +219,30 @@ names a machine SDK:
   gateway's (`type Gateway: Gateway`), and resolves images: `image_digest(image)`
   returns the digest of the content an image names, which the machine about to boot
   then runs pinned.
-- `Machine` carries the behavior: `start(name, spec, egress)` creates and boots a
-  machine from its `Spec`, what `mchn start` asked for, its image pinned to
-  that digest, with its network routed through the daemon's egress decider: `egress`,
-  an `EgressEndpoint`, holds the decider's loopback address and the machine's token,
-  64 hex digits its gateway presents with every flow; `attach(name)` reopens a handle
-  by name; `status()` reports a `Status` (name, `State`, optional pid); `resume()`
-  resumes a paused machine's saved execution; `exec(command, timeout)` runs a command
-  in the guest as the sessions' user, uid 1000, with no input and its output
-  discarded, and returns its exit status, giving up once `timeout` passes; the host
-  keeps none of that output, and its memory for the call stays within a fixed bound,
-  however much the guest writes; and
-  `stop(self)` destroys the machine with its disks.
+- `Machine` carries the behavior:
+  - `start(name, spec, egress)` creates and boots a new machine from its `Spec`, what
+    `mchn start` asked for, its image pinned to that digest, with its network routed
+    through the daemon's egress decider: `egress`, an `EgressEndpoint`, holds the
+    decider's loopback address and the machine's token, 64 hex digits its gateway
+    presents with every flow. A failed boot deletes the machine again; when that
+    delete fails too, the error is `MachineLeftover`.
+  - `update(from, to)` moves a stopped machine from the settings it last ran with,
+    `from`, to those of `to`: its mounts and resources, all or nothing. `from` names
+    the mounts to take away, for an engine that cannot list them.
+  - `power_on(egress)` powers on a machine that exists and is stopped, with its disk;
+    `egress` carries the token minted for this boot. It creates nothing, and a failed
+    boot deletes nothing: the VM may be left alive, and the caller stops it.
+  - `stop()` powers the machine off and keeps its disk, for a later `power_on`; a
+    machine already stopped answers `Ok`, and any error but `MachineNotFound` means it
+    may still run. `delete(self)` removes the machine with its disk; any error but
+    `MachineNotFound` means it may still exist. `MachineNotFound`, from either, is the
+    one confirmation that the engine has no such machine.
+  - `attach(name)` reopens a handle by name; `status()` reports a `Status` (name,
+    `State`, optional pid); `resume()` resumes a paused machine's saved execution.
+  - `exec(command, timeout)` runs a command in the guest as the sessions' user, uid
+    1000, with no input and its output discarded, and returns its exit status, giving
+    up once `timeout` passes; the host keeps none of that output, and its memory for
+    the call stays within a fixed bound, however much the guest writes.
 - `Gateway` decodes the request the engine's gateway writes to the decider before
   each flow: `decode_flow(bytes)` answers `Decoded::Partial(len)` while the request
   needs more bytes, `Decoded::Complete(flow)` with the `Flow`'s token, destination and
@@ -262,11 +276,14 @@ impl Engine for MyEngine {
 
 impl Machine for MyMachine {
     fn start(name: &str, spec: Spec, egress: &EgressEndpoint) -> moonmchn::Result<Self> { todo!() }
+    fn update(&self, from: &Spec, to: &Spec) -> moonmchn::Result<()> { todo!() }
+    fn power_on(&self, egress: &EgressEndpoint) -> moonmchn::Result<()> { todo!() }
     fn attach(name: &str) -> moonmchn::Result<Self> { todo!() }
     fn status(&self) -> moonmchn::Result<Status> { todo!() }
     fn resume(&self) -> moonmchn::Result<()> { todo!() }
     fn exec(&self, command: &[String], timeout: Duration) -> moonmchn::Result<i32> { todo!() }
-    fn stop(self) -> moonmchn::Result<()> { todo!() }
+    fn stop(&self) -> moonmchn::Result<()> { todo!() }
+    fn delete(self) -> moonmchn::Result<()> { todo!() }
 }
 
 impl Gateway for MyGateway {
@@ -303,7 +320,7 @@ digest, with networking on, on virtio-net. The adapter's `start` creates the mac
 through the SDK, then starts it through the engine's own
 `machine start --name <name> --egress-interceptor 127.0.0.1:<port> --mediated-egress`,
 with the token in the engine's environment, `SMOLVM_INTERCEPTOR_TOKEN`, and nowhere in
-its arguments: SDK 1.32.2 cannot pass that flag (smol-machines/smol#314). Its
+its arguments: SDK 1.36.1 cannot pass that flag (smol-machines/smol#314). Its
 `Gateway` decodes the engine's request, the preamble (see [Egress](#egress)).
 `moonmchn_smolmachines::session(name, command, tty)`
 returns the engine client's command line for an `exec` or `shell` session,
@@ -312,6 +329,24 @@ which the CLI runs in place of itself. The adapter also exposes
 `egress_endpoint(endpoint)` in place of the previous SDK `From`
 implementations. These are functions because both configuration and SDK types
 are foreign to the adapter crate under Rust's orphan rules.
+
+For a machine that exists, `update` reads the sizes of its disks and the mounts it
+holds from `smolvm machine status --name <name> --json`: `null` stands for the
+engine's default size, 20 GiB of storage and 10 GiB of overlay, and `shared_folders`
+lists each mount by the real path the engine stored. Then one `smolvm machine update`
+call removes every mount the engine listed, so a mount the record missed goes too,
+adds every mount of `to`, sets `to`'s CPUs and
+memory, turns the GPU on or off when that setting changed, and grows a disk only when
+`to` asks for more than the engine holds, since the engine refuses to shrink one. A
+CPU count or memory that `from` set and `to` leaves unset goes back to the engine's
+default, 4 CPUs and 8192 MiB, as a new machine gets it: the engine keeps any value the
+call leaves out.
+
+`power_on` asks the engine for the machine's data directory,
+`smolvm machine data-dir --name <name>`, and refuses the machine when `storage.raw`
+or `overlay.raw` is missing there: the engine would make new disks and boot it empty.
+Otherwise it runs the same mediated `smolvm machine start` as `start`, with no cleanup
+when the boot fails. `stop` and `delete` go through the SDK.
 
 Conversion remains infallible data mapping, not validation or machine creation.
 Rust field names, TOML keys, unset/default behavior, and CLI behavior are unchanged
@@ -344,9 +379,10 @@ daemon leaves the terminal's session, so closing the terminal or pressing Ctrl-C
 leaves it running. It shows up in `ps` as `mchn daemon start --detached`;
 `daemon start` passes that hidden flag to the background copy.
 
-`daemon stop` refuses while the daemon holds any machine: every machine with a
-record, whatever its state, plus boots still in progress. `daemon stop --force` stops
-them all first; see [Stopping](#stopping).
+`daemon stop` refuses while the daemon holds any machine that may run: every
+record that does not say `off`, one that cannot be read included, plus boots still in
+progress. A stopped machine runs nothing, so it does not count. `daemon stop --force`
+stops them all first; see [Stopping](#stopping).
 
 `daemon stop` and `daemon status` give up after 5 seconds when the daemon accepts the
 connection but doesn't read the request or doesn't answer. They fail at once when
@@ -428,15 +464,15 @@ or runs out of time (see [Stopping](#stopping)). The machine's network gateway
 keeps the port and the token it booted with, and every flow it makes is denied
 until a daemon answers on that port again. The daemon holds every token in memory
 alone, so the records are the only copy that survives it: each daemon reloads the
-tokens from the records when it starts, then keeps them current, adding a
-machine's token when it writes the record and dropping it when it removes the
-record.
+tokens from the records that say `on` when it starts, then keeps them current, adding a
+machine's token when a boot writes its record `on`, and dropping it once the engine
+confirms the machine stopped or gone.
 
 The first daemon listens on a free port and writes it to `egress/port`, and every
-later one listens on that port again. While any record exists, a daemon that
-cannot, because another process holds the port, refuses to start until the port is
-free: `daemon start` fails with
-`failed to listen for egress decisions on 127.0.0.1:<port>`. With no record, no
+later one listens on that port again. While any record does not say `off`, one that
+cannot be read included, a daemon that cannot, because another process holds the
+port, refuses to start until the port is free: `daemon start` fails with
+`failed to listen for egress decisions on 127.0.0.1:<port>`. With no such record, no
 machine depends on the port, so the daemon moves to a free one and writes it down.
 
 Unix socket paths are limited to 104 bytes on macOS and 108 on Linux.
@@ -453,18 +489,23 @@ closes.
 | `{"status":{}}` | `{"done":{"pid":1234,"version":"0.1.0"}}` |
 | `{"shutdown":{"force":false}}` | `{"done":null}`, then the daemon exits; or the refusal below |
 | `{"shutdown":{"force":true}}` | `{"done":null}`, then the daemon stops every machine and exits |
-| `{"machine_start":{"name":"x","spec":{…,"egress":{"allow":["*"],"deny":[]}}}}` | `{"done":{"started":{"name":"x","state":"running","pid":4242}}}`, or `already_running` in place of `started` |
-| `{"machine_stop":{"name":"x"}}` | `{"done":"stopped"}` or `{"done":"not_running"}` |
+| `{"machine_start":{"name":"x","spec":{"image":{"name":"…","chosen":true},…,"egress":{"allow":["*"],"deny":[]}}}}` | `{"done":{"started":{"name":"x","state":"running","pid":4242}}}`, or `already_running` in place of `started` |
+| `{"machine_stop":{"name":"x"}}` | `{"done":"stopped"}`, `{"done":"deleted"}` for an ephemeral machine, or `{"done":"not_running"}` |
+| `{"machine_delete":{"name":"x","force":false}}` | `{"done":"deleted"}` or `{"done":"not_found"}` |
 | `{"machine_status":{"name":"x"}}` | `{"done":{"status":{"name":"x","state":"running","pid":4242},"marker":{"image":{"name":"…","digest":"sha256:…"},…}}}`: `marker` holds the spec from the machine's marker, never its token |
-| `{"machine_list":{}}` | `{"done":[{"name":"x","state":"running","pid":4242}]}` |
+| `{"machine_list":{}}` | `{"done":[{"status":{"name":"x","state":"running","pid":4242},"marker":{"ephemeral":true,"image":{…},…}}]}`: one row per machine, shaped as `machine_status`'s reply, its `marker` `null` when the record cannot be read |
 | `{"machine_resolve":{"name":"x"}}` | `{"done":null}`, or `{"error":{"message":"machine x not found"}}`, or `machine x is starting` |
 | any other line | `{"error":{"message":"invalid request: …"}}` |
 
-`{"shutdown":{}}` means `"force":false`. A request that fails gets
-`{"error":{"message":"…"}}` with the message the CLI prints after `error: `, such as
+`{"shutdown":{}}` and `{"machine_delete":{"name":"x"}}` mean `"force":false`. A
+request that fails gets `{"error":{"message":"…"}}` with the message the CLI prints
+after `error: `, such as
 `` {"error":{"message":"1 running machine(s); pass `--force` to stop them"}} ``.
 `machine_start` carries the machine's spec, built from `config.toml`, so a request
-may hold up to 64 KiB.
+may hold up to 64 KiB. Its image's `chosen` is `true` when `--image` named the image,
+and left out otherwise, which means `false`: an image not chosen boots a new machine
+only, and a machine that exists boots its own (see [Images](#images)). The spec's
+`ephemeral` is `true` for `--ephemeral`, and left out otherwise, which means `false`.
 
 `nc -U` works as a client:
 
@@ -481,27 +522,32 @@ daemon the same way:
 1. It stops accepting connections. A client that connects now waits, and fails once
    the daemon exits.
 2. It waits for the requests it accepted earlier, boots in progress included. Among
-   them, `mchn start` and `mchn stop` fail with `the daemon is stopping`,
-   while the others answer as usual. A client that stops reading its reply is
-   dropped after 5 seconds, so it cannot hold up the teardown. The wait lasts at
-   most 5 minutes: a request still running then, for example one stuck in an
-   engine call, is left behind, and the daemon logs
+   them, `mchn start`, `mchn stop` and `mchn delete` fail with
+   `the daemon is stopping`, while the others answer as usual. A client that stops
+   reading its reply is dropped after 5 seconds, so it cannot hold up the teardown.
+   The wait lasts at most 5 minutes: a request still running then, for example one
+   stuck in an engine call, is left behind, and the daemon logs
    `gave up waiting for <n> request(s) after 300s`.
-3. It stops every machine. Before each stop it announces the stop inside the
-   machine, with the reason `the Moon MCHN daemon is stopping`, and ends its
+3. It stops every machine whose record does not say `off`, as `mchn stop` does:
+   each powers off and keeps its disk, and its record turns `off`, while an
+   ephemeral machine is deleted with its disk and its record. A stopped machine
+   gets no engine call and no line. Before each stop it announces the stop inside
+   the machine, with the reason `the Moon MCHN daemon is stopping`, and ends its
    sessions (see [Lifecycle](#lifecycle)), which adds at most 5 seconds. It writes
-   `stopped machine <name>` or `failed to stop machine <name>: <error>` to its log
+   `stopped machine <name>`, `deleted machine <name>` for an ephemeral machine, or
+   `failed to stop machine <name>: <error>` to its log
    for each, or `failed to list machines: <error>` when it cannot read the
    records. The stops are bounded to 5 minutes as well. A machine whose stop has
-   not finished by then, or whose start or stop was still running when step 2 gave
-   up, keeps its record and is logged as
-   `failed to stop machine <name>: machine <name> is stopping` (or `starting`).
+   not finished by then, or whose start, stop or delete was still running when step 2
+   gave up, keeps its record and is logged as
+   `failed to stop machine <name>: machine <name> is stopping` (or `starting`, or
+   `deleting`).
 4. It writes `stopped` to its log and exits.
 
 An unforced `daemon stop` only gets past the refusal with no machines, so
 `daemon stop --force` and `SIGTERM` are the two ways that stop machines. A machine
-that fails to stop keeps its record, so a later `mchn stop` can retry; the daemon
-exits anyway.
+that fails to stop keeps its record as it is, `on`, so a later `mchn stop` can
+retry; the daemon exits anyway.
 
 ### Egress
 
@@ -592,7 +638,8 @@ smolmachines the engine refuses the host's loopback on its own too, so the gatew
 
 The lists are the ones in the machine's spec, which `mchn start` took from
 `config.toml`; a running machine keeps them until `mchn stop` (see
-[Lifecycle](#lifecycle)).
+[Lifecycle](#lifecycle)). Each start of a stopped machine takes them from
+`config.toml` again, with a new token, and the last boot's token answers for nothing.
 
 Each machine has a token of its own, 32 random bytes drawn when it boots, kept in hex in
 its record (see [Records](#records)) and in the daemon's memory, and handed to the engine
@@ -649,32 +696,49 @@ within the limits below:
 
 ## Machines
 
-The machine commands, `mchn start`, `stop`, `status`, `list`, `exec` and `shell`, run
-on Linux and macOS and need a running daemon; they never start one.
+The machine commands, `mchn start`, `stop`, `delete`, `status`, `list`, `exec` and
+`shell`, run on Linux and macOS and need a running daemon; they never start one.
 
 ### Commands
 
 | Command | Prints | Exit code |
 |---|---|---|
-| `mchn start x` | `Machine x started (pid N)`, or `Machine x already running (pid N)` | 0 |
-| `mchn start x --image <image>` | the same, booting that image; see [Images](#images) | 0 |
-| `mchn stop x` | `Machine x stopped`, or `Machine x not running` | 0 |
-| `mchn status x` | `running (pid N)`, `starting`, `stopping`, `paused`, `failed` or `unknown` | 0 |
+| `mchn start x` | `Machine x started (pid N)`, or `Machine x already running (pid N)`; a machine that exists boots its own image | 0 |
+| `mchn start x --image <image>` | the same, booting that image, which a machine that exists must have been created from; see [Images](#images) | 0 |
+| `mchn start x --ephemeral` | the same, for a one-off machine that its stop deletes; see [Lifecycle](#lifecycle) | 0 |
+| `mchn start x --ephemeral`, for a durable machine | ``error: machine x is not ephemeral; run `mchn delete x && mchn start x --ephemeral` to delete it and start it again as ephemeral, or pick another name`` | 1 |
+| `mchn start x`, for an ephemeral machine | ``error: machine x is ephemeral; pass `--ephemeral`, or run `mchn stop x` to discard it`` | 1 |
+| `mchn stop x`, for a running machine | `Machine x stopped`; its disk stays for the next start | 0 |
+| `mchn stop x`, for an ephemeral machine, in any state | `Machine x stopped and deleted`; its disk and its record are gone | 0 |
+| `mchn stop x`, for a stopped machine or an unknown name | `Machine x not running`; the engine is not asked | 0 |
+| `mchn stop x`, for a paused machine, under smolmachines | `error: the engine failed: …`, the engine's refusal; see [Lifecycle](#lifecycle) | 1 |
+| `mchn delete x`, for a machine the engine reports stopped or failed | `Machine x deleted` | 0 |
+| `mchn delete x`, for an unknown name | `Machine x not found` | 0 |
+| `mchn delete x`, for a running, starting or paused machine | ``error: machine x is running; run `mchn stop x` first, or pass `--force` `` | 1 |
+| `mchn delete x`, for a machine the engine reports stopping, or cannot report | `error: machine x is stopping`, or the `unknown` error of `mchn start` below | 1 |
+| `mchn delete x --force` | the stop announcement inside the machine, then `Machine x deleted`; the engine is not asked | 0 |
+| `mchn status x` | `running (pid N)`, `starting`, `stopping`, `deleting`, `paused`, `stopped`, `failed` or `unknown` | 0 |
 | `mchn status --extended x` | the block below | 0 |
-| `mchn list` | one `x  running (pid N)` line per machine, sorted by name; nothing when there are none | 0 |
+| `mchn list` | one `x  running (pid N)` line per machine, sorted by name, with `  ephemeral` after an ephemeral machine's state; nothing when there are none | 0 |
 | `mchn exec x -- <command>…` | whatever the command prints; see [Sessions](#sessions) | the command's |
 | `mchn shell x` | a login shell as uid 1000, `moonmchn` in the official image, in the image's `WORKDIR` | the shell's |
 | `mchn status x`, `mchn exec x` or `mchn shell x` for an unknown name | `error: machine x not found` | 1 |
+| `mchn exec x` or `mchn shell x` for a stopped machine | ``error: machine x is stopped; run `mchn start x` `` | 1 |
 | `mchn start Alpha` | `error: invalid machine name "Alpha": use lowercase letters, digits, '_', '.' and '-', starting with a letter or digit` | 1 |
 | `mchn start x`, with a bad pattern in `[egress]`, such as `allow = ["foo bar"]` or `deny = ["*"]` | `error: failed to parse …/config.toml as TOML: …`, naming the pattern and its rule: `invalid egress pattern "foo bar": labels contain letters, digits and '-', and cannot be empty` | 1 |
 | `mchn start x`, with a relative mount source such as `./data` | `error: invalid mount source "./data": a host directory must be an absolute path` | 1 |
+| `mchn start x`, with a mount source that does not exist, such as `/host/gone` | `error: failed to access /host/gone` | 1 |
 | `mchn start x --image alpine`, a reference without its registry host | `error: invalid image "alpine": a registry reference must start with its registry host` | 1 |
 | `mchn start x --image -` | `error: invalid image "-": an image on stdin is not supported; pass the archive's path` | 1 |
 | `mchn start x --image ./rootfs/`, a directory | `error: invalid image "./rootfs/": a local image must be a docker save archive file` | 1 |
 | `mchn start x --image ghcr.io/org/private:tag`, a private image | `error: failed to resolve image ghcr.io/org/private:tag: 403 Forbidden from https://ghcr.io/token: …`; see [Images](#images) | 1 |
-| `mchn start x`, for a record the engine cannot report | ``error: the engine cannot report machine x; retry, or run `mchn machine stop x` to discard it`` | 1 |
-| `mchn start x`, running or paused with a different configuration, `[egress]` included, or image | ``error: machine x is running with a different configuration; run `mchn machine stop x` to discard it, then start it again`` | 1 |
-| `mchn start`, `stop`, `exec` or `shell` on `x` while another client starts or stops `x` | `error: machine x is starting`, or `stopping` | 1 |
+| `mchn start x`, for a record the engine cannot report | ``error: the engine cannot report machine x; retry, or run `mchn delete x --force` to discard it`` | 1 |
+| `mchn start x`, for a record that is empty or does not parse | ``error: the record of machine x cannot be read; run `mchn delete x` to remove the machine`` | 1 |
+| `mchn start x --image <path>`, for an archive removed or moved since the machine was created | `error: failed to access <path>`; the daemon is not asked, and `mchn start x` boots the machine | 1 |
+| `mchn start x --image <other>`, or a request pinning another digest, for a machine created from another image | ``error: machine "x" was created from image "<image>"; run `mchn delete x && mchn start x --image <other>` to delete it and start it from the other image`` | 1 |
+| `mchn start x`, running or paused with other mounts, resources or `[egress]` | ``error: machine x is running with a different configuration; run `mchn stop x`, then start it again`` | 1 |
+| `mchn start x`, for a machine the engine reports `failed`, when booting it fails | ``error: machine x failed to start: <the engine's error>; run `mchn delete x` to remove it`` | 1 |
+| `mchn start`, `stop`, `delete`, `exec` or `shell` on `x` while another client starts, stops or deletes `x` | `error: machine x is starting`, `stopping` or `deleting` | 1 |
 | `mchn exec x` without `--` and a command | clap's usage error | 2 |
 | `mchn exec` or `mchn shell`, when the machine stops during the session | the announcement, then the session ends; see [Lifecycle](#lifecycle) | 129 |
 | `mchn exec` or `mchn shell`, on a record left by a reboot | the engine client's own message, such as `Error: vm not found: x` | the client's |
@@ -712,13 +776,15 @@ moment between a boot claiming the name and writing its record.
 
 `mchn start` reads `config.toml` (see [Directories](#directories)) and sends it
 with the request; the daemon reads no user files. Every machine starts from that
-one configuration; the name and `--image` are the only per-machine inputs.
+one configuration; the name, `--image` and `--ephemeral` are the only per-machine
+inputs.
 
 ### Images
 
-`mchn start x` boots `Image::default()`,
+A new machine boots `Image::default()`,
 `ghcr.io/galaxyloop-labs/moonmchn:default`, unless `--image` names another
-in one of two forms:
+in one of two forms; a machine that exists boots its own image unless `--image` is
+given:
 
 - A registry reference that starts with its registry host, such as
   `ghcr.io/org/name:tag`; the tag defaults to `latest`, and
@@ -740,10 +806,19 @@ is pulled by that digest, with no request to resolve it, and an archive whose im
 id differs, or a reference that names another digest, is refused before anything is
 written: `image <image> holds sha256:…, but the spec pins sha256:…`.
 
-A machine that exists is never resolved again: `mchn start` on it compares its
-spec with the request, every field but the digest, which counts only when the
-request names one. So it needs no network and treats a moved tag as the same
-machine. `mchn stop` then `mchn start` boots the tag's new content.
+A machine's image is fixed, and a machine that exists is never resolved again.
+`mchn start x` without `--image` boots the image its record names, unchecked: the
+CLI sends the default image, marked not chosen, and the daemon compares nothing.
+`mchn start x --image <image>` checks the image against the record, the name and,
+when the request names one, the digest, before it asks the engine. Another image
+is refused, whatever the machine's state, and `mchn delete` is the way to start
+the name from another one. So a start of a machine that exists needs no network
+and reads no archive: a moved tag, or an archive rebuilt, boots the recorded
+content. An archive removed or moved since then works only for a bare
+`mchn start x`: with `--image` and the old path, the CLI fails before the daemon is
+asked, `failed to access <path>`, since it makes the path absolute against the
+filesystem. A machine never follows its tag: `mchn delete`, then
+`mchn start`, boots the tag's new content in a new machine.
 
 The daemon asks registries anonymously, over `https`, redirects and token endpoints
 included: a plain `http` URL fails before any request goes out, since the digest the
@@ -783,54 +858,79 @@ command's. `shell` opens a login shell, `sh -l`, with a terminal.
 |---|---|
 | `starting` | a `mchn start` is booting it, or the engine reports it booting |
 | `running` | the engine reports it running |
-| `stopping` | a `mchn stop` is destroying it, or the engine reports it stopping |
-| `paused` | the engine is saving or holds its execution for a later resume. `mchn start` resumes it when the configuration matches and refuses a different one; `mchn stop` discards it |
-| `failed` | the engine reports it dead: stopped, errored or deleted. `mchn start` deletes it and boots it fresh |
-| `unknown` | the engine gave no usable answer: the machine may be missing, or the engine could not be asked. Nothing acts on it: `mchn start` refuses, and `mchn stop` asks the engine to confirm |
+| `stopping` | a `mchn stop` is powering it off, or the engine reports it stopping |
+| `deleting` | a `mchn delete` is deleting it with its disk; only the daemon reports it, no engine does |
+| `paused` | the engine is saving or holds its execution for a later resume. `mchn start` resumes it when the configuration matches and refuses a different one; `mchn delete --force` discards it |
+| `stopped` | the engine reports it powered off with its disk kept, as a killed VM or a host reboot leaves it. `mchn start` boots it with its disk, the request's settings and a new egress token; a refused boot leaves it stopped |
+| `failed` | the engine reports it errored or deleted. `mchn start` tries to boot it as it is, with its disk; a refusal prints the engine's error and names `mchn delete` |
+| `unknown` | the engine gave no usable answer: the machine may be missing, or the engine could not be asked. Nothing acts on it: `mchn start` and `mchn delete` refuse and name `mchn delete --force`, and `mchn stop` asks the engine to confirm |
 
 ### Lifecycle
 
-Machines are ephemeral: `mchn stop` destroys the machine together with its
-disks, and the next `mchn start` boots a fresh one. `mchn start` on a running
-machine with the same configuration changes nothing and reports `already running`,
-so it is safe to repeat. With a different configuration it refuses: applying it
-needs a fresh boot, which would destroy the running machine. The engine may report
-a machine paused, although Moon MCHN never pauses one: `mchn start` resumes it
-under the same configuration rule and reports `started`, where the engine can resume
-it. Under smolmachines it cannot, for a machine started with mediated egress, which
-every machine is: `mchn start` reports the engine's refusal,
-`mediated egress: this machine requires an external interceptor on every start`, and
-`mchn stop` discards the machine.
+A machine, durable by default, keeps its disk until `mchn delete`: `mchn stop` powers it off and keeps
+its disk and its record, and the next `mchn start` boots it again with that disk.
+That start keeps the machine's image, the one it was created from (see
+[Images](#images)), and takes everything else from the request: the mounts, the
+resources and the egress lists, so a `config.toml` edited meanwhile applies.
+`mchn start` on a running machine with the same configuration changes nothing and
+reports `already running`, so it is safe to repeat. With a different configuration
+it refuses: a running machine takes other settings only at its next boot, so
+`mchn stop`, then `mchn start`, applies them. The engine may report a machine
+paused, although Moon MCHN never pauses one: `mchn start` resumes it under the same
+configuration rule and reports `started`, where the engine can resume it. Under
+smolmachines it cannot, for a machine started with mediated egress, which every
+machine is: `mchn start` reports the engine's refusal,
+`mediated egress: this machine requires an external interceptor on every start`,
+`mchn stop` reports the engine's refusal to stop a machine with saved execution, and
+`mchn delete --force` discards the machine.
+
+`mchn start x --ephemeral` creates a one-off machine instead: any stop ends it,
+`mchn stop`, `daemon stop --force` or `SIGTERM`, deleting the machine with its
+disk and its record. Its kind is fixed when it is created: `mchn start` refuses
+`--ephemeral` for a durable machine, and refuses an ephemeral machine without it,
+so a start never drops a disk the user keeps, nor keeps one they meant to drop.
+`mchn stop` deletes an ephemeral machine in any state, and an ephemeral machine
+the engine reports stopped or failed, as a reboot leaves it, is never booted
+again: `mchn start x --ephemeral` deletes it and creates a new one in its place,
+its image resolved again. A record that cannot be read counts as durable: its
+machine is powered off with its disk kept.
 
 Every machine gets its egress token when it boots: the daemon draws it, writes it into
 the record before the engine starts the machine, and answers for it from then on (see
-[Egress](#egress)). A boot that fails removes the record, and `mchn stop` removes it
-once the machine is gone; either way the daemon stops answering for the token.
+[Egress](#egress)). A new machine's boot that fails removes the record. `mchn stop`
+turns the record `off` once the engine confirms the machine stopped, and
+`mchn delete` removes it once the machine is gone; either way the daemon stops
+answering for the token.
 
-The daemon runs one operation per name at a time. A concurrent `mchn start` or
-`mchn stop` on a name being started or stopped fails at once; it never waits.
+The daemon runs one operation per name at a time. A concurrent `mchn start`,
+`mchn stop` or `mchn delete` on a name being started, stopped or deleted fails at
+once; it never waits.
 Sequential scripts are safe, because the daemon replies only once an operation has
 ended: `mchn stop x && mchn start x` works.
 
 The CLI waits up to 5 seconds for `mchn status` and `mchn list`, and up to 5
-minutes for `mchn start` and `mchn stop`. Each bound applies to sending the
-request and then again to waiting for its reply, so a daemon that stops reading is
-given up on as well. A client that times out, or is
-interrupted, leaves the daemon finishing the operation: the record ends consistent,
-and `mchn status` shows the outcome.
+minutes for `mchn start`, `mchn stop` and `mchn delete`. Each bound applies to
+sending the request and then again to waiting for its reply, so a daemon that stops
+reading is given up on as well. A client that times out, or is interrupted, leaves
+the daemon finishing the operation: the record ends consistent, and `mchn status`
+shows the outcome.
 
-Before every stop, by `mchn stop`, `daemon stop --force` or `SIGTERM`, the daemon
-announces it inside the machine. Every terminal in the guest shows:
+Before every stop, by `mchn stop`, `mchn delete --force`, `daemon stop --force` or
+`SIGTERM`, the daemon announces it inside the machine. Every terminal in the guest
+shows:
 
 ```
 Broadcast message from moonmchn:
 
-Machine x is stopping now: mchn machine stop x.
+Machine x is stopping now: mchn stop x.
 ```
 
-with `the Moon MCHN daemon is stopping` as the reason when the daemon itself stops.
+with `mchn delete x` as the reason for a forced delete, and
+`the Moon MCHN daemon is stopping` when the daemon itself stops. An unforced
+`mchn delete` announces nothing: the engine has just reported the machine stopped
+or failed.
 The daemon then hangs up every session, so each `mchn exec` and `mchn shell`
-ends with exit status 129 before the machine disappears, and the stop follows at
+ends with exit status 129 before the machine goes, and the stop follows at
 once. The announcement is best effort: Moon MCHN gives up on it after 5 seconds,
 a failure is ignored, and it never blocks the stop. None of its output is held in
 the daemon's memory, however much the guest writes.
@@ -839,26 +939,38 @@ the daemon's memory, however much the guest writes.
 
 The daemon keeps one record per machine, `machines/<name>` in the state directory,
 holding the machine's spec as TOML: what `mchn start` asked for, the image as
-given included, with the digest it resolved to beside it (see [Images](#images)).
+given included, with the digest it resolved to beside it (see [Images](#images)),
+and `chosen = true` when `--image` named it as the machine was created; a later
+start keeps that choice, whatever it sends. An ephemeral machine's spec holds
+`ephemeral = true`; a durable one's holds no `ephemeral`.
 `mchn status --extended` prints that spec, as in the block above. A record:
 
-- is written before the boot, so its modification time is the start time;
-- is removed only once the engine confirms the machine is gone: `mchn stop`
-  succeeded, or the engine has no such machine (only its own `vm not found`
-  answer naming the machine counts), so a failing engine install keeps the record;
-- stays when `mchn stop` fails, so the machine stays listed and a retry finds it;
+- is written before a new machine's first boot, and rewritten at each later start
+  and at each stop, so its modification time is the last of them;
+- is removed only once the engine confirms the machine is gone: `mchn delete`
+  succeeded, or the engine has no such machine (only its own `vm not found` answer
+  naming the machine counts), so a failing engine install keeps the record;
+  `mchn stop` keeps it, turned `off`, except for an ephemeral machine, whose stop
+  removes it with the machine;
+- is removed by `mchn delete` without being read, so a record nothing else can read
+  can still go; `mchn stop` powers the machine of an empty record, or of one that
+  does not parse, off all the same, and leaves the record as it is;
+- stays as it is when `mchn stop` or `mchn delete` fails, so the machine stays listed
+  and a retry finds it;
 - stays when a boot fails and deleting the half-created machine fails too, and
-  `mchn stop` retries the deletion;
+  `mchn delete` retries the deletion;
 - survives daemon restarts, so a new daemon reports on the machines an earlier one
   started;
 - is enough to boot the same content again: `--image <repository>@<digest>` for a
   registry image, and the same archive file, kept unchanged, for a local one.
 
-In the file, the spec sits under `[spec]`, below an `[egress]` table holding `token`,
-64 hex digits that the machine's network gateway presents to the daemon's egress
-decider. The token is random, drawn by the daemon when the machine boots and kept
-for its life; a new daemon reloads it from the record (see
-[State directory](#state-directory)). `mchn status`, `--extended` included,
+In the file, the spec sits under `[spec]`, below `power` and an `[egress]` table
+holding `token`, 64 hex digits that the machine's network gateway presents to the
+daemon's egress decider. `power` is `on` from a boot until the engine confirms the
+machine stopped, then `off`. The token is random, drawn by the daemon at each boot;
+a stopped machine's record keeps its last boot's token, and the decider answers for
+it only while the record says `on`. A new daemon reloads the tokens of the records
+that say `on` (see [State directory](#state-directory)). `mchn status`, `--extended` included,
 never shows it: the daemon replies with the spec alone, so the token never reaches
 the CLI. The daemon never logs it either.
 
@@ -868,7 +980,7 @@ default, so `alpha` and `Alpha` would share one record.
 
 ### Engine
 
-The daemon drives machines through smolmachines 1.32.2. Unless a compatible `smolvm`
+The daemon drives machines through smolmachines 1.36.1. Unless a compatible `smolvm`
 is installed, on `PATH` or as `~/.local/bin/smolvm` or `~/.smolvm/smolvm`, the SDK
 downloads its pinned, checksum-verified engine (about 37 MiB) on the first
 `mchn start`, into its cache: `$SMOLMACHINES_CACHE_DIR`, else
@@ -937,10 +1049,13 @@ published outside this repository, for `linux/arm64` and `linux/amd64`, and name
   unobserved until the next `daemon start`, whose `mchn list` shows them again
   from their records.
 - After a reboot, or a crash that took the machines down, their records remain.
-  `mchn list` keeps showing them, as `failed` when the engine reports them dead
-  and as `unknown` when it cannot report them, until `mchn stop <name>` confirms
-  each with the engine and removes the record. Until then `mchn exec` and
+  `mchn list` shows them `stopped`, or `unknown` when the engine cannot report
+  them, and `mchn start <name>` boots each with its disk. Until then their records
+  still say `on`: `daemon stop` counts them as running, and `mchn exec` and
   `mchn shell` resolve such a record and fail at the engine, with its message.
+  `mchn stop <name>` turns such a record `off`. An ephemeral machine's leftovers,
+  its disk included, stay until `mchn stop <name>` deletes them, or
+  `mchn start <name> --ephemeral` replaces them.
 - A private image cannot be resolved, since the daemon asks registries anonymously.
   Boot it by its digest, with the engine's registries file holding the credentials
   for the pull (see [Images](#images)).
@@ -960,8 +1075,19 @@ published outside this repository, for `linux/arm64` and `linux/amd64`, and name
   start with `connection reset by peer` (see [Egress](#egress)).
 - A record written before images, without `digest` and `image`, fails to parse:
   `mchn status` fails on it, and `mchn exec` and `mchn shell` fail at the
-  engine, until `mchn stop` removes it and `mchn start` boots afresh.
+  engine, until `mchn delete` removes it and `mchn start` boots afresh.
 - The announcement adds up to 5 seconds to every stop.
+- The engine empties `/tmp` at every start: files kept across a stop belong
+  elsewhere, such as the home directory or `/var/tmp`.
+- A machine never follows its tag: it boots the content it was created from until
+  `mchn delete`, then `mchn start`, creates it again (see [Images](#images)).
+- Under smolmachines, a machine's disks live in the engine's cache directory, the
+  path `smolvm machine data-dir --name <name>` prints, such as
+  `~/Library/Caches/smolvm/vms/<id>/` on macOS. Clearing it destroys every kept disk;
+  `mchn start` then refuses the machine, and `mchn delete` removes it.
+- Under smolmachines, an `overlay` setting takes hold at a machine's first restart:
+  the engine creates a machine with its default overlay, and the start after a stop
+  grows it.
 - The egress lists judge TCP flows alone: DNS resolves freely, and every other UDP
   datagram is denied. So DNS is a way out whatever the lists say, `allow = []`
   included: a guest hands data to whoever runs a domain's nameservers through the
@@ -1007,9 +1133,9 @@ published outside this repository, for `linux/arm64` and `linux/amd64`, and name
   (virtual machine monitor) runs unconfined on the host.
 - Under smolmachines, the engine cannot pause a machine created from an archive, nor
   one with a GPU, whose Vulkan state its checkpoint cannot capture; and it cannot
-  resume a paused machine started with mediated egress. `mchn start` on one
-  reports the engine's refusal, and `mchn stop`, then `mchn start`, is the way
-  out.
+  resume a paused machine started with mediated egress, nor stop one. `mchn start`
+  and `mchn stop` on one report the engine's refusal, and `mchn delete --force` is
+  the way out.
 - A home on a network filesystem may not support the daemon's socket and lock, or
   the engine's cache. Point `MOONMCHN_HOME` and `SMOLMACHINES_CACHE_DIR` at a
   local disk.

@@ -74,7 +74,8 @@ image real machines boot.
    only in `[egress]` and a read-only mount of this directory at `/redteam`;
 3. for each phase (`open`, `allowlist`, `denylist`), boots `redteam-<phase>`,
    checks that the probe tools are present, runs
-   `sh /redteam/redteam.sh <phase>`, and stops the machine;
+   `sh /redteam/redteam.sh <phase>`, and stops the machine, which keeps its
+   disk until the end of the run, when the runner deletes it;
 4. diffs each phase's verdicts against its baseline (see The gate) and prints a
    consolidated summary; every run logs its results under its own directory.
 
@@ -111,7 +112,9 @@ new probe lands — re-bless the baseline in the same commit, the way a SPEC edi
 travels with its code. The tests in `redteam/tests/` run without a machine,
 each with `sh` (`sh redteam/tests/gate-test.sh`): `gate-test.sh` covers the
 gate's parsing, and `run-test.sh` the runner stopping when it cannot create
-its isolated home.
+its isolated home, its cleanup deleting the run's machines through a restarted
+daemon or keeping the home when it cannot list them, and a signal ending the
+run.
 
 ## Where the results land
 
@@ -223,9 +226,14 @@ baseline so the regression side keeps watching it.
   browser would.
 - The suite writes nothing outside the guest's `/tmp`, never changes the
   machine's configuration, and reads only world-readable or own process state.
-- The runner isolates everything under a throwaway `MOONMCHN_HOME` and stops
-  every machine it boots. `--keep` is for a human who wants to poke at the
-  leftovers; clean up with `mchn daemon stop --force` there when done.
+- The runner isolates everything under a throwaway `MOONMCHN_HOME`, and deletes
+  every machine it boots before it removes that home: a machine left in the
+  engine would refuse the next run's start of its name. `--keep` is for a human
+  who wants to poke at the leftovers, which it keeps stopped; clean up with
+  `mchn daemon start`, then `mchn delete <name>`, under that home when done. A
+  delete that fails keeps the home too, for the same cleanup. The cleanup stops
+  the daemon before it deletes, through a daemon started anew, so a boot that
+  Ctrl-C cut short, or a daemon that died during the run, leaves nothing behind.
 
 ## Why not CI, yet
 

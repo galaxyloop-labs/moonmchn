@@ -6,7 +6,6 @@ Read [CHANGELOG.md](../CHANGELOG.md) for what was already built.
 
 In the order we plan to build them.
 
-- **Durable machines:** a machine keeps its disk across `stop` and `start` by default; `--ephemeral` creates a one-off machine.
 - **Mounts:** mount host directories into the VM (read-write or read-only).
 - **Sandbox:** the VM process confined by the host kernel, with Seatbelt on macOS and Landlock on Linux.
 - **Environment variables:** per machine.
@@ -59,7 +58,6 @@ flowchart RL
   mounts["Mounts"]
   packages["Package<br/>management"]
   cache["Nix binary<br/>cache"]
-  durable["Durable<br/>machines"]
   backups["Backups"]
   vpn["VPN"]
   logger["Logger"]
@@ -82,9 +80,7 @@ flowchart RL
   project --> reproducible
   project --> mounts
   packages --> reproducible
-  packages --> durable
   cache --> packages
-  backups --> durable
 
   classDef later stroke-dasharray: 5 4
   class services,backups,cache,ssl,vpn,logger later

@@ -1,5 +1,36 @@
 # Moon MCHN Changelog
 
+## unreleased
+
+### Features
+
+- **BREAKING** Durable machines
+
+  Machines are durable: `mchn stop` keeps a machine's disk, and a machine
+  keeps its image, until `mchn delete`. A script that relied on `mchn stop x && mchn start x`
+  for a fresh machine passes `--ephemeral`, or runs `mchn delete x && mchn start x`. Mount
+  sources must be host directories. The daemon no longer reads the records of machines that
+  v0.3.1 or earlier started.
+
+  1. Before installing, stop the daemon and every machine with the version installed now:
+     `mchn daemon stop --force`. That version discards each machine's disk as it stops it.
+  2. Install: `cargo install moonmchn-cli --locked`.
+  3. In `config.toml` (`$MOONMCHN_HOME/config.toml`, else `$XDG_CONFIG_HOME/moonmchn/config.toml`,
+     else `~/.config/moonmchn/config.toml`), delete each `[[mounts]]` entry whose `source` is
+     a URL, such as `s3://bucket/prefix`.
+  4. Start the daemon: `mchn daemon start`.
+
+### Bug Fixes
+
+- **deps**: Bump `pin-project-lite` because yanked (@jodosha)
+- **deps**: Bump `serde`, `serde_core`, `serde_derive` because of yanked version of `serde_derive` (@jodosha)
+- **deps**: Bump `serde_json` for RUSTSEC-2026-0659 (@jodosha)
+
+### Chores
+
+- **deps**: Bump the cargo group across 1 directory with 3 updates [#18](https://github.com/galaxyloop-labs/moonmchn/pull/18) (@dependabot[bot])
+- **deps**: Bump the github-actions group with 4 updates [#19](https://github.com/galaxyloop-labs/moonmchn/pull/19) (@dependabot[bot])
+
 ## v0.3.1 - 2026-12-03
 
 ### Bug Fixes
@@ -12,6 +43,7 @@
 
 ### Chores
 
+- Release v0.3.1 (@jodosha)
 - **deps**: Bump the github-actions group with 6 updates [#14](https://github.com/galaxyloop-labs/moonmchn/pull/14) (@dependabot[bot])
 - **deps**: Bump the cargo group across 1 directory with 3 updates [#15](https://github.com/galaxyloop-labs/moonmchn/pull/15) (@dependabot[bot])
 - **deps**: Bump cachix/install-nix-action [#11](https://github.com/galaxyloop-labs/moonmchn/pull/11) (@dependabot[bot])

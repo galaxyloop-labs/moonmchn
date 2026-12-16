@@ -1,37 +1,48 @@
-//! `mchn start`, `stop`, `status`, `list`, `exec` and `shell`: manage machines through the
-//! daemon.
+//! `mchn start`, `stop`, `delete`, `status`, `list`, `exec` and `shell`: manage machines
+//! through the daemon.
 
 use std::io::{self, IsTerminal, Stderr, Stdin, Stdout, Write};
 use std::os::unix::process::CommandExt;
 
 use anyhow::Context;
-use moonmchn::daemon::api::{MachineStart, MachineStatus, MachineStop};
+use moonmchn::daemon::api::{MachineDelete, MachineStart, MachineStatus, MachineStop};
 use moonmchn::image::Image;
 use moonmchn::machine;
 
 use super::client;
 use crate::cli::MachineCommand;
 
+/// What `mchn list` writes after an ephemeral machine's state, two spaces apart from it.
+const EPHEMERAL_MARK: &str = "ephemeral";
+
 pub(crate) fn run(subcommand: MachineCommand, out: &mut impl Write) -> anyhow::Result<()> {
     // Each arm writes its output and yields the write's `io::Result`; a failed request
     // returns early through `?` instead. A session arm writes nothing and returns `session`'s
     // result.
     match subcommand {
-        MachineCommand::Start { name, image } => {
-            writeln!(out, "{}", start(&name, image.as_deref())?)
-        }
+        MachineCommand::Start {
+            name,
+            image,
+            ephemeral,
+        } => writeln!(out, "{}", start(&name, image.as_deref(), ephemeral)?),
         MachineCommand::Stop { name } => match client()?.machine_stop(&name)? {
             MachineStop::Stopped => writeln!(out, "Machine {name} stopped"),
+            // An ephemeral machine: its stop deletes it with its disk.
+            MachineStop::Deleted => writeln!(out, "Machine {name} stopped and deleted"),
             MachineStop::NotRunning => writeln!(out, "Machine {name} not running"),
+        },
+        MachineCommand::Delete { name, force } => match client()?.machine_delete(&name, force)? {
+            MachineDelete::Deleted => writeln!(out, "Machine {name} deleted"),
+            MachineDelete::NotFound => writeln!(out, "Machine {name} not found"),
         },
         MachineCommand::Status { name, extended } => {
             let status = client()?.machine_status(&name)?;
             write!(out, "{}", render_status(&status, extended)?)
         }
-        MachineCommand::List => client()?.machine_list()?.iter().try_for_each(|status| {
-            let pid = pid_suffix(status.pid);
-            writeln!(out, "{}  {}{pid}", status.name, status.state)
-        }),
+        MachineCommand::List => client()?
+            .machine_list()?
+            .iter()
+            .try_for_each(|row| writeln!(out, "{}", render_row(row))),
         MachineCommand::Exec {
             name,
             no_tty,
@@ -50,12 +61,15 @@ pub(crate) fn run(subcommand: MachineCommand, out: &mut impl Write) -> anyhow::R
     .context("failed to write machine output")
 }
 
-/// Boots `name` from `image`, or the default image, with the configuration file's settings,
-/// and describes the outcome.
-fn start(name: &str, image: Option<&str>) -> anyhow::Result<String> {
+/// Boots `name` with the configuration file's settings, and describes the outcome.
+///
+/// The spec names `image`, chosen, or the default image, not chosen. A machine that exists keeps
+/// its own image unless the user chose one; a new machine boots the spec's image either way.
+/// With `ephemeral`, the spec asks for a one-off machine, which its stop deletes.
+fn start(name: &str, image: Option<&str>, ephemeral: bool) -> anyhow::Result<String> {
     let config = moonmchn::Config::load()?;
-    let image = image.map(Image::resolve).transpose()?.unwrap_or_default();
-    let spec = machine_spec(config, image);
+    let image = image.map(Image::resolve).transpose()?;
+    let spec = machine_spec(config, image, ephemeral);
 
     Ok(match client()?.machine_start(name, spec)? {
         MachineStart::Started(status) => {
@@ -68,8 +82,9 @@ fn start(name: &str, image: Option<&str>) -> anyhow::Result<String> {
 }
 
 /// The spec `start` sends: the configuration file's mounts, resources and `[egress]` lists as
-/// written, and `image` with no digest, since the daemon pins the image when the machine boots.
-fn machine_spec(config: moonmchn::Config, image: Image) -> machine::Spec {
+/// written, `image`, chosen, or the default image, not chosen, and `ephemeral` as given. No
+/// digest either way, since the daemon pins the image when the machine boots.
+fn machine_spec(config: moonmchn::Config, image: Option<Image>, ephemeral: bool) -> machine::Spec {
     // The machine spec holds the configuration file's fields, plus the image.
     // Destructuring fails to compile once the file gains a field, and the literal below once
     // the machine spec does.
@@ -79,15 +94,19 @@ fn machine_spec(config: moonmchn::Config, image: Image) -> machine::Spec {
         egress,
     } = config;
 
+    let chosen = image.is_some();
+
     machine::Spec {
         // No digest: the daemon pins the image when the machine boots.
         image: machine::ImageSpec {
-            name: image,
+            name: image.unwrap_or_default(),
             digest: None,
+            chosen,
         },
         mounts,
         resources,
         egress,
+        ephemeral,
     }
 }
 
@@ -106,6 +125,24 @@ fn session(name: &str, command: &[String], tty: bool) -> anyhow::Result<()> {
         "failed to run the engine client {}",
         program.display()
     )))
+}
+
+/// One line of `mchn list`: the machine's name, its state and pid, then `EPHEMERAL_MARK` for
+/// an ephemeral machine. A durable machine, or a row whose record has no spec to read, gets no
+/// mark.
+fn render_row(row: &MachineStatus) -> String {
+    let status = &row.status;
+    let mark = if row.marker.as_ref().is_some_and(|spec| spec.ephemeral) {
+        format!("  {EPHEMERAL_MARK}")
+    } else {
+        String::new()
+    };
+    format!(
+        "{}  {}{}{mark}",
+        status.name,
+        status.state,
+        pid_suffix(status.pid)
+    )
 }
 
 /// ` (pid N)` for a machine with a process, and nothing otherwise.
@@ -162,7 +199,7 @@ mod tests {
         };
         let image = Image::parse("ghcr.io/org/name:latest").unwrap();
 
-        let spec = machine_spec(config.clone(), image.clone());
+        let spec = machine_spec(config.clone(), Some(image.clone()), true);
 
         // No digest: the daemon pins the image when the machine boots.
         assert_eq!(
@@ -170,11 +207,13 @@ mod tests {
             machine::ImageSpec {
                 name: image,
                 digest: None,
+                chosen: true,
             }
         );
         assert_eq!(spec.mounts, config.mounts);
         assert_eq!(spec.resources, config.resources);
         assert_eq!(spec.egress, config.egress);
+        assert!(spec.ephemeral);
     }
 
     fn report(state: State, pid: Option<u32>, spec: Option<machine::Spec>) -> MachineStatus {
@@ -186,6 +225,32 @@ mod tests {
             },
             marker: spec,
         }
+    }
+
+    #[test]
+    fn a_list_row_marks_an_ephemeral_machine() {
+        let ephemeral = machine::Spec {
+            ephemeral: true,
+            ..machine::Spec::default()
+        };
+
+        assert_eq!(
+            render_row(&report(State::Running, Some(4242), Some(ephemeral))),
+            "alpha  running (pid 4242)  ephemeral"
+        );
+        // A durable machine, and a row with no spec, get no mark.
+        assert_eq!(
+            render_row(&report(
+                State::Running,
+                Some(4242),
+                Some(machine::Spec::default())
+            )),
+            "alpha  running (pid 4242)"
+        );
+        assert_eq!(
+            render_row(&report(State::Stopped, None, None)),
+            "alpha  stopped"
+        );
     }
 
     #[test]

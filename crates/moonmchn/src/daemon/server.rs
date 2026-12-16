@@ -17,7 +17,7 @@ use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use crate::daemon::api::{Reply, Request, Status};
+use crate::daemon::api::{MachineStop, Reply, Request, Status};
 use crate::daemon::machines::Machines;
 use crate::daemon::{decider, egress, instance, log, state};
 use crate::machine::Engine;
@@ -64,6 +64,25 @@ pub enum Mode {
     Detached,
 }
 
+/// Who asked for the shutdown, as the serve loop hands it to the teardown.
+///
+/// A request's handler runs in a task of its own, and the teardown in the serve loop's. This
+/// value crosses from one to the other, so the teardown knows whether a machine may be on
+/// without reading the records again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shutdown {
+    /// No request did. The daemon serves with this value, and only `SIGTERM` ends the serve
+    /// loop with it still in place. A signal counts nothing, so machines may be on: the
+    /// teardown stops them.
+    Signal,
+    /// An unforced request, accepted: `close` counted no machine and closed admission in the
+    /// same step, so none is on and none can start. The teardown has none to stop.
+    Normal,
+    /// A forced request: it goes ahead whatever runs, and `close` counted nothing, so machines
+    /// may be on. The teardown stops them.
+    Forced,
+}
+
 /// Start the daemon server in the given directory and write output to `out`.
 ///
 /// The daemon alone creates its state directory: `dir`, its missing parents and the
@@ -90,11 +109,11 @@ pub enum Mode {
 /// running when the second ends keeps its record, and `serve_in` returns without waiting for
 /// either. [`serve`](crate::daemon::serve) passes 5 minutes.
 ///
-/// A start or a stop left behind keeps the daemon's lock on `daemon.pid` while it runs, so the
-/// lock is released when the last of them ends. A process that keeps running after `serve_in`
-/// returned cannot start another daemon in `dir` until the operations left behind are over:
-/// that daemon fails with [`Error::DaemonAlreadyRunning`]. The CLI's daemon process exits as
-/// soon as `serve_in` returns, which releases the lock.
+/// A start, a stop or a delete left behind keeps the daemon's lock on `daemon.pid` while it
+/// runs, so the lock is released when the last of them ends. A process that keeps running
+/// after `serve_in` returned cannot start another daemon in `dir` until the operations left
+/// behind are over: that daemon fails with [`Error::DaemonAlreadyRunning`]. The CLI's daemon
+/// process exits as soon as `serve_in` returns, which releases the lock.
 ///
 /// # Errors
 ///
@@ -129,7 +148,8 @@ pub fn serve_in<E: Engine>(
         .build()
         .map_err(Error::DaemonServe)?;
 
-    let (tx, mut rx) = watch::channel(false);
+    // `Signal` until a request asks: with no request, a signal is what ends the serve loop.
+    let (tx, mut rx) = watch::channel(Shutdown::Signal);
 
     let result = runtime.block_on(async {
         let socket = instance::socket_path(dir);
@@ -155,7 +175,8 @@ pub fn serve_in<E: Engine>(
             tokio::select! {
                 biased;
 
-                _ = rx.wait_for(|&stop| stop) => break,
+                // A request asked: any value other than the one the daemon serves with.
+                _ = rx.wait_for(|&asked| asked != Shutdown::Signal) => break,
                 _ = sigterm.recv() => break,
 
                 // Reap finished handlers, or the set would keep every one until shutdown. An
@@ -188,8 +209,12 @@ pub fn serve_in<E: Engine>(
             writer.write_line(out, &line);
         }
 
+        // Who asked: a request, or `Signal` when `SIGTERM` ended the loop. Copied out in a
+        // statement of its own: the borrow locks the channel's value, which a handler still
+        // running writes during the teardown's wait.
+        let asked = *rx.borrow();
         // After a shutdown request and after `SIGTERM` alike.
-        teardown::<E>(&machines, &mut handlers, out, teardown_timeout).await;
+        teardown::<E>(&machines, &mut handlers, out, teardown_timeout, asked).await;
         // The decider answers until the teardown ends. The lines it sent during the teardown
         // drop with `log_rx`, so `stopped` stays the last line.
         decider.abort();
@@ -204,9 +229,9 @@ pub fn serve_in<E: Engine>(
     // teardown that waited for everything, the pool is idle, and dropping the runtime would not
     // have waited either, so the normal path is unchanged.
     //
-    // A start or a stop left behind still holds its clone of the daemon's lock, so the lock is
-    // released when the last of them ends, possibly after `serve_in` has returned. Until then,
-    // a process that keeps running cannot start another daemon in `dir`, which keeps that
+    // A start, a stop or a delete left behind still holds its clone of the daemon's lock, so the
+    // lock is released when the last of them ends, possibly after `serve_in` has returned. Until
+    // then, a process that keeps running cannot start another daemon in `dir`, which keeps that
     // daemon from racing the operations left behind on a marker. The CLI's daemon process exits
     // at once, and releases the lock with it.
     runtime.shutdown_background();
@@ -261,20 +286,33 @@ fn dropped_lines(missed: u64) -> String {
 }
 
 /// Tears the daemon down: closes admission, waits for the accepted requests, stops every
-/// machine, and writes the final `stopped` line to `out`.
+/// machine that is not stopped already, and writes the final `stopped` line to `out`.
 ///
 /// A shutdown request has closed admission already; `SIGTERM` closes it here. The requests
 /// are waited for first, so `stop_all` sees every machine, boots in flight included. Each wait
 /// is bounded by `timeout`.
+///
+/// `asked` is who asked for the shutdown. An unforced request read every record to count the
+/// machines, and found none on: the teardown stops nothing, and reads no record again. A forced
+/// request and `SIGTERM` counted nothing, so `stop_all` looks for their machines.
 async fn teardown<E: Engine>(
     machines: &Machines,
     handlers: &mut JoinSet<io::Result<()>>,
     out: &mut impl Write,
     timeout: Duration,
+    asked: Shutdown,
 ) {
     drop(machines.close(true));
     drain(handlers, timeout, out).await;
-    stop_machines::<E>(machines, timeout, out).await;
+    match asked {
+        Shutdown::Normal => {
+            // No machine is on, and none can start: there is none to stop.
+        }
+        // Nothing was counted: machines may be on.
+        Shutdown::Forced | Shutdown::Signal => {
+            stop_machines::<E>(machines, timeout, out).await;
+        }
+    }
     drop(writeln!(out, "stopped"));
 }
 
@@ -301,13 +339,20 @@ async fn drain(handlers: &mut JoinSet<io::Result<()>>, timeout: Duration, out: &
     }
 }
 
-/// Stops every machine within `timeout`, writing one line per machine to `out`.
+/// Stops every machine that is not stopped already within `timeout`, writing one line per
+/// machine it stops or deletes to `out`: `stopped machine <name>` for a durable machine, and
+/// `deleted machine <name>` for an ephemeral one.
 async fn stop_machines<E: Engine>(machines: &Machines, timeout: Duration, out: &mut impl Write) {
     match machines.stop_all::<E>(timeout).await {
         Ok(outcomes) => {
             for (name, outcome) in outcomes {
                 drop(match outcome {
-                    Ok(()) => writeln!(out, "stopped machine {name}"),
+                    Ok(MachineStop::Deleted) => writeln!(out, "deleted machine {name}"),
+                    // `NotRunning` comes back for a machine the engine had lost: its marker is
+                    // gone too, so it reads as stopped.
+                    Ok(MachineStop::Stopped | MachineStop::NotRunning) => {
+                        writeln!(out, "stopped machine {name}")
+                    }
                     Err(e) => writeln!(out, "failed to stop machine {name}: {e}"),
                 });
             }
@@ -320,7 +365,7 @@ async fn stop_machines<E: Engine>(machines: &Machines, timeout: Duration, out: &
 
 async fn handle<E: Engine>(
     stream: UnixStream,
-    tx: watch::Sender<bool>,
+    tx: watch::Sender<Shutdown>,
     machines: Arc<Machines>,
 ) -> io::Result<()> {
     let (reader, mut writer) = stream.into_split();
@@ -346,6 +391,9 @@ async fn handle<E: Engine>(
         Ok(Request::MachineStop { name }) => {
             send(&mut writer, machines.stop::<E>(name).await).await
         }
+        Ok(Request::MachineDelete { name, force }) => {
+            send(&mut writer, machines.delete::<E>(name, force).await).await
+        }
         Ok(Request::MachineList {}) => send(&mut writer, machines.list::<E>().await).await,
         Ok(Request::MachineResolve { name }) => send(&mut writer, machines.resolve(name)).await,
         Err(e) => invalid_request(&mut writer, &e).await,
@@ -362,14 +410,17 @@ fn status() -> Status {
 
 /// Answers a shutdown request, and stops the daemon when it may.
 ///
-/// `close` counts the machines, and closes admission when `force` is set or nothing runs. With
-/// machines running and no `force`, the request is refused and the daemon stays up. Once
-/// admission is closed, the daemon goes down even if the reply fails: a daemon that refuses
-/// every operation must not stay up.
+/// `close` closes admission when `force` is set or nothing runs; without `force` it counts the
+/// machines first. With machines running and no `force`, the request is refused and the daemon
+/// stays up. Once admission is closed, the daemon goes down even if the reply fails: a daemon
+/// that refuses every operation must not stay up.
+///
+/// The serve loop is told who asked. An unforced request gets past the refusal only when
+/// `close` counted no machine: `Normal`. A forced one counted nothing: `Forced`.
 async fn shutdown(
     writer: &mut OwnedWriteHalf,
     machines: &Machines,
-    tx: &watch::Sender<bool>,
+    tx: &watch::Sender<Shutdown>,
     force: bool,
 ) -> io::Result<()> {
     match machines.close(force) {
@@ -378,7 +429,11 @@ async fn shutdown(
         }
         Ok(_) => {
             let sent = send_reply(writer, &Reply::Done(())).await;
-            tx.send_replace(true);
+            tx.send_replace(if force {
+                Shutdown::Forced
+            } else {
+                Shutdown::Normal
+            });
             sent
         }
         Err(e) => send(writer, Err::<(), _>(e)).await,

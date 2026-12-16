@@ -9,16 +9,18 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::daemon::api::{MachineStart, MachineStatus, MachineStop, Reply, Request, Status};
+use crate::daemon::api::{
+    MachineDelete, MachineStart, MachineStatus, MachineStop, Reply, Request, Status,
+};
 use crate::daemon::instance;
 use crate::machine;
 use crate::{Error, Result};
 
-/// How long to wait for the reply to a request that does not boot or destroy a machine, and
+/// How long to wait for the reply to a request that does not boot, stop or delete a machine, and
 /// for a stopping daemon to release its lock.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long to wait for a machine operation: a request that boots or destroys a machine.
+/// How long to wait for a machine operation: a request that boots, stops or deletes a machine.
 const OPERATION_TIMEOUT: Duration = Duration::from_mins(5);
 
 /// How long to wait between attempts to acquire the lock after a shutdown request.
@@ -134,18 +136,38 @@ impl Client {
         )
     }
 
-    /// List the machines that the daemon knows about.
+    /// Delete a machine and its disk. Without `force`, the daemon refuses a machine that is
+    /// running, starting or paused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DaemonRequest`] if the daemon rejects the request, a running machine
+    /// without `force` included. Returns [`Error::DaemonNotRunning`] if no daemon answers, and
+    /// other errors if the request or its reply fails. The variants of [`Error`] describe each
+    /// case.
+    pub fn machine_delete(&self, name: &str, force: bool) -> Result<MachineDelete> {
+        self.request(
+            &Request::MachineDelete {
+                name: name.to_string(),
+                force,
+            },
+            self.operation_timeout,
+        )
+    }
+
+    /// List the machines that the daemon knows about, each with the spec its record holds.
     ///
     /// # Errors
     ///
     /// Returns [`Error::DaemonRequest`] if the daemon rejects the request.
     /// Returns [`Error::DaemonNotRunning`] if no daemon answers, and other errors if the
     /// request or its reply fails. The variants of [`Error`] describe each case.
-    pub fn machine_list(&self) -> Result<Vec<machine::Status>> {
+    pub fn machine_list(&self) -> Result<Vec<MachineStatus>> {
         self.request(&Request::MachineList {}, self.reply_timeout)
     }
 
-    /// Resolve a machine: check that the daemon owns it and that no start or stop holds it.
+    /// Resolve a machine: check that the daemon owns it and that no start, stop or delete holds
+    /// it.
     ///
     /// # Errors
     ///
