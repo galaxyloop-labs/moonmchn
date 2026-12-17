@@ -58,10 +58,14 @@ None.
   each process. This bash has no line editing.
 - Beyond coreutils, the shell, Nix and OpenSSL the image ships no command: `grep`, `sed`,
   `awk`, `find`, `tar`, an editor or a network tool is one `nix profile add` away.
+- A `PATH` that starts at `/bin` for every process, root's included: a name `/bin` holds
+  resolves to root's file, whoever asks. The session user's two directories follow: its own
+  profile, and Nix's default profile, `/nix/var/nix/profiles/default`, where Nix and OpenSSL
+  live. `mchn exec` gets that `PATH`. A login shell, which `mchn shell` opens, reads
+  `/etc/profile`, which puts those two directories first for `moonmchn`: there a package it
+  installs wins by name, even over a command of `/bin`.
 - Single-user Nix owned by `moonmchn`, with `nix-command` and `flakes` on, and `nixpkgs`
-  pinned to the image's own revision. Nix and OpenSSL live in the store and reach `PATH`
-  through Nix's default profile, `/nix/var/nix/profiles/default`, after the user's own
-  profile and ahead of `/bin`. A one-off install inside a machine:
+  pinned to the image's own revision. A one-off install inside a machine:
 
   ```sh
   nix profile add nixpkgs#ripgrep
@@ -109,7 +113,7 @@ image; no person does.
 - **Smoke test** (`.github/scripts/images-smoke-test.sh`): the guest contract, the account
   files as regular files (the engine reads them from outside the guest's root), the store's
   owner, a system that is root's with no link into the store, whose programs name no store
-  path and are position independent, a one-off
+  path and are position independent, the `PATH` of the config and of a login shell, a one-off
   `nix profile add nixpkgs#hello`, and no layer entry whose path starts with `/` (the engine
   skips those when it pulls from a registry).
 - **Unchanged images stay put:** an image whose platforms' configs equal those the moving tag

@@ -113,9 +113,18 @@ expect "root's programs are position independent" "3" program_types
 expect "a shared /tmp" "1777" as_user stat -c %a /tmp
 expect "no entrypoint and no cmd" "null null" config "{{json .Config.Entrypoint}} {{json .Config.Cmd}}"
 expect "every layer names its files relatively" "0" absolute_entries
-# shellcheck disable=SC2016 # $PATH expands inside the image, from its config.
-expect "one-off installs reach PATH" "/home/moonmchn/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/bin" \
-  as_user sh -c 'echo "$PATH"'
+# The config gives every process one PATH, root's included, with /bin first: a name /bin holds
+# resolves to root's file, whoever asks. /etc/profile, which a login shell reads and `mchn
+# shell` opens one, puts moonmchn's own programs first, for moonmchn alone.
+# shellcheck disable=SC2016 # $PATH expands inside the image.
+expect "the config's PATH starts at /bin, and one-off installs reach it" \
+  "/bin:/home/moonmchn/.nix-profile/bin:/nix/var/nix/profiles/default/bin" as_user sh -c 'echo "$PATH"'
+# shellcheck disable=SC2016 # $PATH expands inside the image.
+expect "a login shell puts moonmchn's own programs first" \
+  "/home/moonmchn/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/bin" as_user sh -l -c 'echo "$PATH"'
+# shellcheck disable=SC2016 # $PATH expands inside the image.
+expect "a login shell leaves root's PATH at /bin first" \
+  "/bin:/home/moonmchn/.nix-profile/bin:/nix/var/nix/profiles/default/bin" as_root sh -l -c 'echo "$PATH"'
 expect "a one-off install works" "Hello, world!" \
   as_user sh -c "nix profile add nixpkgs#hello >/dev/null 2>&1 && hello"
 

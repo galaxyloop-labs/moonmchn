@@ -12,12 +12,24 @@ let
   # so Nix, openssl and git all verify TLS over HTTPS.
   caBundle = "/etc/ssl/certs/ca-bundle.crt";
 
-  # `nix profile add` links its packages here, so they reach `PATH`: `mchn exec` starts no
-  # login shell, so the image config is the one place `PATH` is set.
+  # `nix profile add` links its packages here, so they reach `PATH`.
   profileBin = "${guest.home}/.nix-profile/bin";
 
   # Nix's default profile, where the image links the packages it ships in the store.
   defaultProfile = "/nix/var/nix/profiles/default";
+
+  # `PATH` is set in two places. The image's config gives every process one value, root's
+  # included, and it is all `mchn exec` gets, since it starts no shell: `/bin` comes first
+  # there, so a name `/bin` holds resolves to root's file whoever asks, and the session user's
+  # two directories follow. `/etc/profile` is read by a login shell, which `mchn shell` opens:
+  # for any user but root it puts those two directories first, so a package that user installs
+  # wins by name where a person types.
+  loginProfile = pkgs.writeText "profile" ''
+    if [ "$(/bin/id -u)" -ne 0 ]; then
+      PATH=${profileBin}:${defaultProfile}/bin:/bin
+      export PATH
+    fi
+  '';
 
   # The binary cache one-off installs substitute from, and its public key.
   cache = "https://cache.nixos.org";
@@ -148,9 +160,9 @@ pkgs.dockerTools.buildLayeredImage {
   includeNixDB = true;
 
   # The system is root's: coreutils, bash as `sh`, `/usr/bin/env` for `#!/usr/bin/env` scripts,
-  # Nix's configuration and the CA bundle are copied in as files of its own. A link into the
-  # store would hand them to the session user, since whoever owns a directory replaces what it
-  # holds.
+  # the login profile, Nix's configuration and the CA bundle are copied in as files of its own.
+  # A link into the store would hand them to the session user, since whoever owns a directory
+  # replaces what it holds.
   #
   # The store and its database belong to the contract user, as a single-user install's do, so
   # its Nix can add packages without root.
@@ -160,6 +172,7 @@ pkgs.dockerTools.buildLayeredImage {
     cp ${bash}/bin/bash ./bin/bash
     ln -s bash ./bin/sh
     ln -s /bin/env ./usr/bin/env
+    cp ${loginProfile} ./etc/profile
     cp ${nixConf} ./etc/nix/nix.conf
     cp ${registry} ./etc/nix/registry.json
     cp -r ${pkgs.cacert}/etc/ssl ./etc/ssl
@@ -173,7 +186,7 @@ pkgs.dockerTools.buildLayeredImage {
     User = guest.user;
     WorkingDir = guest.workingDir;
     Env = [
-      "PATH=${profileBin}:${defaultProfile}/bin:/bin"
+      "PATH=/bin:${profileBin}:${defaultProfile}/bin"
       "PKG_CONFIG_PATH=${defaultProfile}/lib/pkgconfig"
       "SSL_CERT_FILE=${caBundle}"
       "NIX_SSL_CERT_FILE=${caBundle}"
