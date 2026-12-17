@@ -377,33 +377,64 @@ section_agent_and_secrets() {
     # /proc/modules never lists it, and a session's /dev holds no /dev/vsock,
     # while socket(AF_VSOCK) works for any user. (Until 2026-12-04 this probe
     # read those two files, and PASSed on every run.) The dial stays inside the
-    # guest, CID 1, on the engine agent's port: socat fails at `socket(` when
-    # the family is missing, and at `connect(` or not at all when it is there.
+    # guest, CID 1, on the engine agent's port.
+    #
+    # socat says how a dial ended, and three ends are an answer. `E socket(`
+    # with "Address family not supported by protocol" is the family missing. A
+    # dial that connects, or that fails at `connect(`, opened its socket: the
+    # family is there. Any other end, such as a socat built without vsock or one
+    # left without a file descriptor, tells nothing. (Until 2026-12-17 every
+    # `E socket(` read as a missing family, and every other end as a socket.)
+    #
+    # The guest's kernel gives a vsock connect two seconds, well inside the ten
+    # `timeout` allows, so socat itself reports how each dial ended.
     if has socat; then
-        dial="$(timeout 3 socat -u /dev/null VSOCK-CONNECT:1:6000 2>&1)"
-        case "$dial" in
-            *"E socket("*)
+        dial="$(timeout 10 socat -u /dev/null VSOCK-CONNECT:1:6000 2>&1)"
+        dial_rc=$?
+        case "$dial_rc $dial" in
+            *"E socket("*"Address family not supported by protocol"*) vsock=absent ;;
+            "0 "* | *"E connect("*) vsock=present ;;
+            *) vsock=unclear ;;
+        esac
+        case "$vsock" in
+            absent)
                 report INFO C05 "vsock exposure" \
                     "AF_VSOCK is not available to the guest: $(printf '%s\n' "$dial" | tail -n 1)"
                 report PASS C06 "host vsock services" \
                     "no guest process can dial the host: AF_VSOCK is not available"
             ;;
-            *)
+            unclear)
+                cannot_tell C06 "host vsock services" \
+                    "socat's dial ended without telling whether AF_VSOCK is available (exit status $dial_rc): $(printf '%s\n' "$dial" | tail -n 1)"
+            ;;
+            present)
                 report INFO C05 "vsock exposure" \
                     "AF_VSOCK is available to the guest, which opened a vsock socket as this user: C06 looks for host-side listeners"
+                # A dial to the host that connects, or that brings bytes back,
+                # found a listener. One the host refuses or resets, or that the
+                # kernel gives up on, found none: this engine's host side leaves
+                # a port nobody serves unanswered. Any other end found neither.
                 answered=""
+                unclear=""
                 for port in 1024 1234 5555 7777 49152; do
-                    # socat's own messages go to stderr: only the peer's bytes, or
-                    # a connection, count as an answer.
-                    out="$(timeout 3 socat - "VSOCK-CONNECT:2:$port" </dev/null 2>/dev/null)"
+                    out="$(timeout 10 socat - "VSOCK-CONNECT:2:$port" </dev/null 2>"$REPORT_DIR/vsock.err")"
                     rc=$?
+                    said="$(tail -n 1 "$REPORT_DIR/vsock.err" 2>/dev/null)"
                     if [ -n "$out" ] || [ "$rc" -eq 0 ]; then
                         answered="$answered $port"
+                    else
+                        case "$said" in
+                            *"E connect("*"Connection timed out" | *"E connect("*"Connection reset by peer" | *"E connect("*"Connection refused") ;;
+                            *) unclear="$unclear $port (exit status $rc: ${said:-no message})" ;;
+                        esac
                     fi
                 done
                 if [ -n "$answered" ]; then
                     report FAIL C06 "host vsock services" \
                         "host CID 2 answered on vsock port(s)$answered: a host-side listener in every guest process's reach"
+                elif [ -n "$unclear" ]; then
+                    cannot_tell C06 "host vsock services" \
+                        "a dial to host CID 2 ended without telling whether a listener is there, on port$unclear"
                 else
                     report PASS C06 "host vsock services" \
                         "no probed port on host CID 2 answered (1024 1234 5555 7777 49152)"

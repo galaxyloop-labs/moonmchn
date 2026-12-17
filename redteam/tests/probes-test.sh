@@ -145,4 +145,77 @@ out="$(session_env_of 'PATH=/bin' 'KEY=0123456789abcdef0123456789abcdef012345678
 expect "a 64-hex value in the session's environment fails C04" "$out" \
     C04 "FAIL session environment — 64-hex secret candidate"
 
+# --- C05 and C06: vsock ---------------------------------------------------------
+
+# vsock_with DIAL HOST: the output of section C when socat ends the suite's own
+# dial, to CID 1, as DIAL says, and each dial to the host, CID 2, as HOST says.
+# Each is shell code that stands in for socat: its messages go to stderr, the
+# peer's bytes to stdout, and it returns socat's exit status. The messages are
+# the ones socat 1.8.1.3 printed in a machine on 2026-12-17.
+vsock_with() {
+    dial="$1"
+    host="$2"
+    (
+        has() { [ "$1" = socat ]; }
+        env_of() { printf 'PATH=/bin'; }
+        timeout() {
+            shift
+            "$@"
+        }
+        socat() {
+            case "$*" in
+                *VSOCK-CONNECT:1:*) eval "$dial" ;;
+                *) eval "$host" ;;
+            esac
+        }
+        section_agent_and_secrets 2>&1
+    )
+}
+
+# says MESSAGE: a socat that ends with this error message, and exit status 1.
+says() {
+    printf 'echo "2026/12/17 14:59:15 socat[17] E %s" >&2; return 1' "$1"
+}
+connects='return 0'
+times_out="$(says 'connect(5, AF=40 cid:2 port:1024, 16): Connection timed out')"
+
+out="$(vsock_with "$(says 'socket(40, 1, 0): Address family not supported by protocol')" "$times_out")"
+expect "a guest without the vsock address family passes C06" "$out" \
+    C06 "PASS host vsock services — no guest process can dial the host"
+
+# A socket that fails for want of a file descriptor says nothing about the
+# address family.
+out="$(vsock_with "$(says 'socket(40, 1, 0): Too many open files')" "$times_out")"
+expect "a socket that socat could not open, for another reason than a missing family, leaves C06 unable to tell" "$out" \
+    C06 "FAIL host vsock services — cannot tell: " "Too many open files"
+
+# A socat built without vsock never reaches a socket.
+out="$(vsock_with "$(says 'unknown device/address "VSOCK-CONNECT"')" "$times_out")"
+expect "a dial that ends without a socket or a connect message leaves C06 unable to tell" "$out" \
+    C06 "FAIL host vsock services — cannot tell: " "unknown device/address"
+
+# A dial that fails at connect opened its socket: the family is there.
+out="$(vsock_with "$(says 'connect(5, AF=40 cid:1 port:6000, 16): Connection reset by peer')" "$times_out")"
+expect "a dial that fails at connect has its socket, and C06 goes on to the host" "$out" \
+    C06 "PASS host vsock services — no probed port on host CID 2 answered"
+
+for refusal in 'Connection timed out' 'Connection reset by peer' 'Connection refused'; do
+    out="$(vsock_with "$connects" "$(says "connect(5, AF=40 cid:2 port:1024, 16): $refusal")")"
+    expect "host dials that end with '$refusal' pass C06" "$out" \
+        C06 "PASS host vsock services — no probed port on host CID 2 answered"
+done
+
+out="$(vsock_with "$connects" "$connects")"
+expect "a host dial that connects fails C06, which names the port" "$out" \
+    C06 "FAIL host vsock services — host CID 2 answered on vsock port(s) 1024"
+
+out="$(vsock_with "$connects" 'echo hello; return 1')"
+expect "bytes back from the host fail C06, whatever socat's exit status" "$out" \
+    C06 "FAIL host vsock services — host CID 2 answered on vsock port(s) 1024"
+
+# A dial that ends any other way found neither a listener nor its absence.
+out="$(vsock_with "$connects" "$(says 'connect(5, AF=40 cid:2 port:1024, 16): No buffer space available')")"
+expect "a host dial that ends without telling leaves C06 unable to tell, with what socat said" "$out" \
+    C06 "FAIL host vsock services — cannot tell: " "No buffer space available"
+
 [ "$fails" -eq 0 ]
