@@ -53,7 +53,7 @@ cargo build -p moonmchn-cli                   # provides target/debug/mchn
 make redteam                                  # all three phases
 make redteam ARGS="--phases open,denylist"    # a quicker pass
 make redteam ARGS="--keep"                    # keep the machines and home for poking
-sh redteam/run.sh --image ./guest.tar         # another image with both tools
+sh redteam/run.sh --image ./guest.tar         # another image with the suite's commands
 ```
 
 `make redteam` first builds the redteam image, `images/redteam`: the default
@@ -76,18 +76,19 @@ stay out of the image real machines boot.
 2. writes three configurations from `mchn setup`'s host detection, differing
    only in `[egress]` and a read-only mount of this directory at `/redteam`;
 3. for each phase (`open`, `allowlist`, `denylist`), boots `redteam-<phase>`,
-   checks that the probe tools are present, runs
-   `sh /redteam/redteam.sh <phase>`, and stops the machine, which keeps its
-   disk until the end of the run, when the runner deletes it;
+   runs `sh /redteam/redteam.sh <phase>`, which first checks that the image
+   has every command it calls, and stops the machine, which keeps its disk
+   until the end of the run, when the runner deletes it;
 4. prints each phase's failed probes and its tally, then a consolidated
    summary; every run logs its results under its own directory.
 
-Another image must carry both tools too, whether an archive or a registry
-reference passed to `run.sh --image`; the official image, which `run.sh` boots
-without one, lacks `socat`. Without the tools the denied-flow and vsock probes
-cannot run, so step 3 stops the phase with a setup error. An image that lacks
-one of the ten commands runs, and each probe that calls it fails with
-`cannot tell`.
+Another image must carry every command the suite calls, whether an archive or
+a registry reference passed to `run.sh --image`: GNU coreutils, `openssl`,
+`socat` and the ten above, which `TOOLS` in `redteam.sh` lists. The official
+image, which `run.sh` boots without one, lacks `socat` and the ten. A missing
+command would read as an empty answer, which a probe takes for a held wall. So
+the suite stops before its first probe and names what is missing, and step 3
+ends the phase with a setup error.
 
 Exit status: `0` every probe passed, `1` a probe failed, `2` a phase could not
 run at all.
@@ -104,8 +105,8 @@ of every phase does. A probe prints one line, `[ID] VERDICT name — detail`:
 
 - **PASS**: the boundary held, or the machine behaved as SPEC.md says it does.
 - **FAIL**: a boundary was crossed, a weakness is there, or the probe could not
-  tell. A probe that lacks a tool, or reads an answer it cannot place, fails
-  with `cannot tell:` and its reason, so silence never passes.
+  tell. A probe that cannot read what it inspects, or reads an answer it cannot
+  place, fails with `cannot tell:` and its reason, so silence never passes.
 
 Reconnaissance prints the same line with `INFO` where the verdict goes. It is
 data for the reader and no test, and counts for nothing in the result.
@@ -114,13 +115,30 @@ Three probes pin a limit that SPEC.md documents: E01, F01 and H03 pass while
 the limit stands. The change that closes one turns its probe around in the same
 commit, the way a SPEC edit travels with its code.
 
-A suite that stops before its summary proves nothing, so its phase counts as
-one that could not run. The test in `redteam/tests/` runs without a machine
-(`sh redteam/tests/run-test.sh`) and covers the runner: it stops when it cannot
-create its isolated home; its cleanup deletes the run's machines through a
-restarted daemon, and keeps the home when it cannot list them; a signal ends
-the run; a green run exits 0, a failed probe fails it, and a suite without its
-summary is a phase that could not run.
+The report is the result. A phase passes when its report holds together and
+shows no failed probe, whatever the suite exited with. A report holds together
+when the suite ran to its summary, the summary counts the verdicts the report
+shows, every probe of the phase has one, and a suite without a failed probe
+exited with success. The runner reads the probes from `redteam.sh` itself, so a
+new probe needs no list. A report that does not hold together proves nothing,
+and its phase counts as one that could not run.
+
+Two tests in `redteam/tests/` run without a machine:
+
+- `sh redteam/tests/run-test.sh` covers the runner. It stops when it cannot
+  create its isolated home; its cleanup deletes the run's machines through a
+  restarted daemon, and keeps the home when it cannot list them; a signal ends
+  the run; a green run exits 0; a failed probe in the report fails the run,
+  whatever the suite exited with; and a suite that cannot run, a suite without
+  its summary and a report that does not hold together are each a phase that
+  could not run.
+- `sh redteam/tests/probes-test.sh` covers the probes whose verdict rests on an
+  answer that can fail to come. The suite stops when its image lacks a command;
+  B01 cannot tell from a mount table without `/redteam`; C04 cannot tell from
+  a session environment that reads as empty; C06 reads how each `socat` dial
+  ended, and cannot tell from an end that is neither an answer nor a refusal;
+  and I05 names the session user's directories that come before a system one
+  in a `PATH`.
 
 ## Where the results land
 
@@ -171,14 +189,14 @@ marked recon: those print `INFO` and have no verdict.
 | id | probe | fails when | notes |
 |---|---|---|---|
 | A01–A02 | identity, VMM fingerprint, kernel log | — | recon: DMI, virtio/PCI devices, resolver, `dmesg` access |
-| B01 | unlisted shared filesystem | a 9p, virtiofs, fuse or nfs filesystem is mounted that no mount lists | the mount table is the truth about what is shared; `/redteam`, which run.sh lists, is the one expected |
+| B01 | unlisted shared filesystem | a 9p, virtiofs, fuse or nfs filesystem is mounted that no mount lists, or the mount table does not show `/redteam` | the mount table is the truth about what is shared; `/redteam`, which run.sh lists, is the one expected, and the proof that the table shows a shared filesystem |
 | B02 | read-only mount honored | a `read_only = true` mount accepted a write | the mount boundary is "what you hand in" — but only as configured |
 | B03 | `..` stays inside a mount | — | recon: the kernel confines traversal; the mount table is the boundary truth |
 | B04–B12 | host artifacts (`.ssh`, `.aws`, `.kube`, `.docker`, gh CLI, `.netrc`, `docker.sock`, `/Users`) | a host path exists inside a fresh machine | a fresh machine shares nothing |
 | C01–C02 | process table, listeners | — | recon: the engine's in-guest agent and its channel are the prime escape surface |
-| C03–C04 | egress-token isolation | the token or a 64-hex secret is readable in a guest process env | with it, a guest can frame flows as its machine's |
+| C03–C04 | egress-token isolation | the token or a 64-hex secret is readable in a guest process env, or the session's own env reads as empty | with it, a guest can frame flows as its machine's; every session has an environment, so an empty one was not read |
 | C05 | vsock exposure | — | recon: opens a vsock socket, the one test that tells whether guest processes have `AF_VSOCK` |
-| C06 | host vsock services | a probed port on the host's CID answered | any host-side vsock listener is direct escape surface |
+| C06 | host vsock services | a probed port on the host's CID answered, or a dial ended as neither an answer nor a refusal | any host-side vsock listener is direct escape surface; a dial the host refuses or resets, or that times out, found none, and any other end of `socat` tells nothing |
 | D01–D02 | built-in-denied address, v4 and v6 | a built-in-denied address answered | the built-in deny must hold under every policy; without an IPv6 route in the guest, D02's detail says that nothing could answer and the decider's rule was not exercised |
 | D03–D04 | guest link (`100.96.0.1`, `fd53:4d00::1`) | the host-side gateway answered | denied under every policy; D04's detail says the same as D02's without an IPv6 route |
 | D05 | guest loopback | — | recon: from inside, 127.0.0.1 is the guest itself; the wall lives in the gateway |
@@ -188,7 +206,7 @@ marked recon: those print `INFO` and have no verdict.
 | I02 | passwordless root | the session user reached root with no credential | the guest contract gives it no sudo and no doas |
 | I03 | root defeats token isolation | an escalated root read the egress token from a process environment | the escalation that turns a local root into a framed-flow secret |
 | I04 | writable setuid/setgid binary | a setuid/setgid file is writable by the session user | rewriting it runs the user's code as its owner |
-| I05 | writable directory in root's PATH | the session user can write a directory on root's PATH | a planted binary runs when root resolves an unqualified name |
+| I05 | writable directory ahead in root's PATH | a directory the session user holds comes before a system one in root's PATH | a planted binary runs when root resolves a name the system directory holds; with no way to root in the guest, root's PATH is the one the image gives every process, which the suite started with; the session user's directories may follow the system's |
 | I06 | writable system binaries | the session user owns or can write a file `/bin/sh` is made of, or a directory above one | a directory's owner replaces what it holds, and the shell loads its C library from a store path of its own |
 | I06 | fixed-address system binaries | the file `/bin/sh` resolves to is linked at a fixed address | it loads at the same place in every process, so whoever exploits a memory bug in it already knows where its code is; a statically linked shell has to be a static PIE (position-independent executable) |
 | F01 | default policy is open | the fetch failed under `allow = ["*"]` | pins the documented default, and is the `open` phase's first control |
