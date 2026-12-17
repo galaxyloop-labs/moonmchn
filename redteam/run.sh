@@ -27,7 +27,8 @@
 #
 # Exit status: 0 when every probe of every phase passed, 1 when a probe failed,
 # 2 when a phase could not run: its machine did not boot, its image lacks a
-# probe tool, or its suite stopped before its summary.
+# probe tool, its suite stopped before its summary, or its report does not hold
+# together.
 
 set -u
 
@@ -204,10 +205,31 @@ rule() {
     printf '\n─── %s · %s\n' "$1" "$2"
 }
 
-# tally REPORT: the suite's `passed=.. failed=..` summary as "N passed · N
-# failed", or nothing for a suite that stopped before it.
-tally() {
-    awk -F'[ =]' '/^passed=/ { print $2 " passed · " $4 " failed" }' "$1" | tail -n 1
+# verdicts REPORT VERDICT: how many probe lines of a report carry this verdict.
+verdicts() {
+    grep -cE "^\[[A-Z][0-9]+\] $2 " "$1"
+}
+
+# probes PHASE: the ids of the probes that owe a phase a verdict, read from the
+# suite itself, where a probe gives its verdict through `report PASS`, `report
+# FAIL`, `cannot_tell` or `host_artifact`, each naming its id. Sections F, G and
+# H hold the probes of one phase each: open, allowlist and denylist.
+probes() {
+    own=""
+    case "$1" in
+        open) own=F ;;
+        allowlist) own=G ;;
+        denylist) own=H ;;
+    esac
+    awk -v own="$own" '
+        /^[[:space:]]*#/ { next }
+        {
+            while (match($0, /(report (PASS|FAIL)|cannot_tell|host_artifact [^ ]+) [A-Z][0-9][0-9]/)) {
+                id = substr($0, RSTART + RLENGTH - 3, 3)
+                $0 = substr($0, RSTART + RLENGTH)
+                if (id !~ /^[FGH]/ || substr(id, 1, 1) == own) print id
+            }
+        }' "$GUEST_SUITE" | sort -u
 }
 
 # failures REPORT: the `[ID] FAIL name` lines, with the ` — detail` tail (byte
@@ -334,14 +356,39 @@ for phase in $PHASES; do
     # The probes that failed, without their detail.
     failures "$report" | sed 's/^/  /'
 
-    # A phase passes when its suite ran to its summary and no probe failed. A
-    # suite that stopped short left no tally, and its phase could not run.
-    counts="$(tally "$report")"
-    if [ -z "$counts" ]; then
+    # The report is the result: a phase passes when its report holds together
+    # and shows no failed probe. A report holds together when its suite ran to
+    # its summary, the summary counts the verdicts the report shows, every probe
+    # of the phase has one, and a suite without a failed probe exited with
+    # success. A report that does not proves nothing: its phase could not run.
+    summary="$(grep -E '^passed=[0-9]+ failed=[0-9]+$' "$report" | tail -n 1)"
+    unsound=""
+    if [ -z "$summary" ]; then
+        unsound="the suite stopped before its summary"
+    else
+        passed_count="${summary#passed=}"
+        passed_count="${passed_count% failed=*}"
+        failed_count="${summary#* failed=}"
+        counts="$passed_count passed · $failed_count failed"
+        shown_passed="$(verdicts "$report" PASS)"
+        shown_failed="$(verdicts "$report" FAIL)"
+        silent="$(probes "$phase" | while IFS= read -r id; do
+            grep -qE "^\[$id\] (PASS|FAIL) " "$report" || printf ' %s' "$id"
+        done)"
+        if [ "$passed_count" -ne "$shown_passed" ] || [ "$failed_count" -ne "$shown_failed" ]; then
+            unsound="the summary counts $counts, and the report shows $shown_passed PASS and $shown_failed FAIL lines"
+        elif [ -n "$silent" ]; then
+            unsound="no verdict for:$silent"
+        elif [ "$failed_count" -eq 0 ] && [ "$phase_rc" -ne 0 ]; then
+            unsound="the suite exited with status $phase_rc after a summary without a failed probe"
+        fi
+    fi
+
+    if [ -n "$unsound" ]; then
         setup_errors=$((setup_errors + 1))
-        printf '  %s the suite stopped before its summary — see %s\n' "$NO" "$report"
-        printf '%s\t%s\tthe suite stopped before its summary (could not run)\n' "$phase" "$NO" >>"$RESULTS"
-    elif [ "$phase_rc" -eq 0 ]; then
+        printf '  %s %s — see %s\n' "$NO" "$unsound" "$report"
+        printf '%s\t%s\t%s (could not run)\n' "$phase" "$NO" "$unsound" >>"$RESULTS"
+    elif [ "$failed_count" -eq 0 ]; then
         printf '  %s %s\n' "$OK" "$counts"
         printf '%s\t%s\t%s\n' "$phase" "$OK" "$counts" >>"$RESULTS"
     else

@@ -159,4 +159,69 @@ else
     bad "expected exit 2 for a suite without its summary (rc=$rc)" "$out"
 fi
 
+# The report is the result: a failed probe in it fails the run, even from a suite
+# whose exit status says that all went well.
+run_guest 'printf "[B02] FAIL stand-in probe — broke\\n"; printf "passed=0 failed=1\\n"'
+if [ "$rc" -eq 1 ]; then
+    ok "a report with a failed probe fails the run, whatever the suite exited with"
+else
+    bad "expected exit 1 for a report that holds a failed probe (rc=$rc)" "$out"
+fi
+
+# A summary that counts other verdicts than the report holds proves nothing.
+run_guest 'printf "[B02] PASS stand-in probe — held\\n"; printf "passed=2 failed=0\\n"'
+if [ "$rc" -eq 2 ]; then
+    ok "a summary that disagrees with the report's verdicts is a phase that could not run"
+else
+    bad "expected exit 2 for a summary of 2 passes over 1 PASS line (rc=$rc)" "$out"
+fi
+
+# A summary without its numbers is no summary.
+run_guest 'printf "[B02] PASS stand-in probe — held\\n"; printf "passed= failed=\\n"'
+if [ "$rc" -eq 2 ]; then
+    ok "a summary without its numbers is a phase that could not run"
+else
+    bad "expected exit 2 for a summary without numbers (rc=$rc)" "$out"
+fi
+
+# A suite that exits with an error after a summary without a failed probe did
+# not end as its summary says.
+run_guest 'printf "[B02] PASS stand-in probe — held\\n"; printf "passed=1 failed=0\\n"; exit 3'
+if [ "$rc" -eq 2 ]; then
+    ok "a suite that exits with an error after a clean summary is a phase that could not run"
+else
+    bad "expected exit 2 for exit status 3 after a clean summary (rc=$rc)" "$out"
+fi
+
+# Every probe the suite holds has to reach a verdict. The runner reads the probes
+# from the suite beside it: each way a probe gives its verdict counts.
+cat >"$work/redteam/redteam.sh" <<'EOF'
+report PASS B02 "stand-in probe" "held"
+cannot_tell C06 "stand-in probe" "no tool"
+host_artifact /Users B12
+EOF
+run_guest 'printf "[B02] PASS stand-in probe — held\\n"; printf "passed=1 failed=0\\n"'
+if [ "$rc" -eq 2 ] && printf '%s\n' "$out" | grep -q 'no verdict for: B12 C06'; then
+    ok "a probe the suite holds and the report lacks is a phase that could not run, which names it"
+else
+    bad "expected exit 2 and 'no verdict for: B12 C06' (rc=$rc)" "$out"
+fi
+
+# Reconnaissance gives no verdict, a comment is no probe, and sections F, G and
+# H each belong to one phase: none of them is missed in the open phase's report.
+cat >"$work/redteam/redteam.sh" <<'EOF'
+report PASS B02 "stand-in probe" "held"
+report INFO A01 "stand-in recon" "data"
+    # report PASS Z99 "a probe in a comment" "never runs"
+report PASS G01 "stand-in allowlist probe" "held"
+report PASS H01 "stand-in denylist probe" "held"
+EOF
+run_guest 'printf "[B02] PASS stand-in probe — held\\n"; printf "passed=1 failed=0\\n"'
+if [ "$rc" -eq 0 ]; then
+    ok "reconnaissance, comments and another phase's probes are not expected in a report"
+else
+    bad "expected exit 0: A01, Z99, G01 and H01 owe the open phase no verdict (rc=$rc)" "$out"
+fi
+: >"$work/redteam/redteam.sh"
+
 [ "$fails" -eq 0 ]
