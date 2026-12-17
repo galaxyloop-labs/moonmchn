@@ -159,6 +159,15 @@ else
     bad "expected exit 2 for a suite without its summary (rc=$rc)" "$out"
 fi
 
+# A suite that cannot run says why and exits 2. The console shows its reason,
+# so a missing command is named where the run is read.
+run_guest 'printf "setup error: the image lacks: find grep\\n"; exit 2'
+if [ "$rc" -eq 2 ] && printf '%s\n' "$out" | grep -q 'setup error: the image lacks: find grep'; then
+    ok "a suite that cannot run is a phase that could not run, and the console says why"
+else
+    bad "expected exit 2 and the suite's own reason on the console (rc=$rc)" "$out"
+fi
+
 # The report is the result: a failed probe in it fails the run, even from a suite
 # whose exit status says that all went well.
 run_guest 'printf "[B02] FAIL stand-in probe — broke\\n"; printf "passed=0 failed=1\\n"'

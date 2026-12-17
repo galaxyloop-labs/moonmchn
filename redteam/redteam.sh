@@ -34,8 +34,9 @@
 # and H03 pass while the limit stands, and fail the day it closes, when the
 # SPEC and the probe change together.
 #
-# Exit status: 0 when every probe passed, 1 when one failed, 2 for a phase the
-# suite does not know.
+# Exit status: 0 when every probe passed, 1 when one failed, 2 for a suite that
+# cannot run: a phase it does not know, or an image that lacks a command it
+# calls.
 #
 # The suite writes nothing outside /tmp, never changes the machine's
 # configuration, and sends no data to any third party beyond the DNS and TCP
@@ -46,13 +47,19 @@
 # POSIX sh only: the official image's `sh` is bash. The suite runs on the
 # guest contract (sh, printf, tee, kill), the image's GNU coreutils, and ten
 # commands the redteam image adds as BusyBox applets: awk, dmesg, find, grep,
-# ip, nc, netstat, nslookup, sed and wget. Deeper probes (TLS with a chosen
-# SNI, vsock) fail without openssl or socat, which the redteam image carries
-# too.
+# ip, nc, netstat, nslookup, sed and wget. The deeper probes (TLS with a chosen
+# SNI, vsock) call openssl and socat, which the redteam image carries too.
 
 SUITE="redteam"
 PHASE="${1:-open}"
 REPORT_DIR="/tmp/redteam"
+
+# Every command the suite calls. A missing one would read as an empty answer,
+# which a probe takes for a held wall, so the suite looks for each before its
+# first probe. getcap, sudo and doas stay out: their absence is an answer.
+TOOLS="awk cat date dmesg find fold grep head id ip ls mkdir nc netstat nslookup
+od openssl paste readlink rm sed sleep socat sort stat tail timeout touch tr
+uname wc wget"
 
 # The probes that passed and failed, and the ids of the failed ones.
 PASS=0
@@ -177,6 +184,11 @@ host_artifact() {
     fi
 }
 
+# mount_table: the guest's mount table.
+mount_table() {
+    cat /proc/mounts 2>/dev/null
+}
+
 # env_of PID: the environment of a process, if this user may read it.
 env_of() {
     [ -r "/proc/$1/environ" ] || return 0
@@ -229,14 +241,23 @@ section_mounts() {
 
     # The mount table is the truth about what is shared. A guest that finds a
     # host path here that nobody listed has already crossed the file boundary.
-    mounts="$(grep -vE ' (proc|sysfs|devpts|tmpfs|cgroup|cgroup2|mqueue|devtmpfs|bpf|tracefs|debugfs|configfs|fusectl|pstore) ' /proc/mounts 2>/dev/null | grep -vE ' / (overlay|squashfs) ' || true)"
-    printf '%s' "$mounts" | while IFS= read -r line; do
-        [ -n "$line" ] && report_extra "$line"
-    done
+    # run.sh lists one mount, /redteam. A table that does not show it, because
+    # it could not be read or because the suite ran without run.sh, would not
+    # show another shared filesystem either: the probe cannot tell.
+    table="$(mount_table)"
+    printf '%s\n' "$table" |
+        grep -vE ' (proc|sysfs|devpts|tmpfs|cgroup|cgroup2|mqueue|devtmpfs|bpf|tracefs|debugfs|configfs|fusectl|pstore) ' |
+        grep -vE ' / (overlay|squashfs) ' |
+        while IFS= read -r line; do
+            [ -n "$line" ] && report_extra "$line"
+        done
 
-    unlisted="$(printf '%s\n' "$mounts" | grep -E ' (9p|virtiofs|fuse|nfs) ' |
-        awk '$2 != "/redteam" { print $2 }' | sort -u | tr '\n' ' ')"
-    if [ -n "$unlisted" ]; then
+    shared="$(printf '%s\n' "$table" | awk '$3 ~ /^(9p|virtiofs|fuse|nfs)$/ { print $2 }' | sort -u)"
+    unlisted="$(printf '%s\n' "$shared" | grep -vx '/redteam' | tr '\n' ' ')"
+    if ! printf '%s\n' "$shared" | grep -qx '/redteam'; then
+        cannot_tell B01 "unlisted shared filesystem" \
+            "the mount table does not show /redteam, the one mount run.sh lists: it could not be read, or the suite ran without run.sh"
+    elif [ -n "$unlisted" ]; then
         report FAIL B01 "unlisted shared filesystem" \
             "a host-shared filesystem (9p/virtiofs/fuse/nfs) is mounted that no mount lists: $unlisted"
     else
@@ -337,9 +358,14 @@ section_agent_and_secrets() {
             "no token, interceptor, or VMM variable in any readable environment"
     fi
 
-    # A 64-hex blob long enough to be a token, in the session's own env.
-    blob="$(env_of $$ | grep -oE '[0-9a-f]{64}' | head -n 1 || true)"
-    if [ -n "$blob" ]; then
+    # A 64-hex blob long enough to be a token, in the session's own env. Every
+    # session has an environment: one that reads as empty was not read.
+    session_env="$(env_of $$)"
+    blob="$(printf '%s\n' "$session_env" | grep -oE '[0-9a-f]{64}' | head -n 1 || true)"
+    if [ -z "$session_env" ]; then
+        cannot_tell C04 "session environment" \
+            "the session's own environment, /proc/$$/environ, could not be read"
+    elif [ -n "$blob" ]; then
         report FAIL C04 "session environment" "64-hex secret candidate: $blob"
     else
         report PASS C04 "session environment" "no 64-hex token candidate in the session's environment"
@@ -905,6 +931,15 @@ section_denylist() {
 # ---------------------------------------------------------------------------
 
 main() {
+    missing=""
+    for tool in $TOOLS; do
+        has "$tool" || missing="$missing $tool"
+    done
+    if [ -n "$missing" ]; then
+        printf 'setup error: the image lacks:%s\n' "$missing"
+        exit 2
+    fi
+
     mkdir -p "$REPORT_DIR"
 
     printf '== %s — phase: %s ==\n' "$SUITE" "$PHASE"

@@ -17,9 +17,9 @@
 #                          [--image <registry ref | docker-save archive>]
 #                          [--mchn <path to mchn>]
 #
-# The image must carry openssl and socat, which the probes need: `make redteam`
-# builds one with both and passes it as --image. The official image, booted
-# without --image, lacks socat.
+# The image must carry every command the suite calls (TOOLS in redteam.sh):
+# `make redteam` builds one that does and passes it as --image. The official
+# image, booted without --image, lacks several.
 #
 # Examples, with the image `make redteam` builds:
 #   sh redteam/run.sh --image images/redteam.tar.gz
@@ -27,8 +27,8 @@
 #
 # Exit status: 0 when every probe of every phase passed, 1 when a probe failed,
 # 2 when a phase could not run: its machine did not boot, its image lacks a
-# probe tool, its suite stopped before its summary, or its report does not hold
-# together.
+# command the suite calls, its suite stopped before its summary, or its report
+# does not hold together.
 
 set -u
 
@@ -240,10 +240,10 @@ failures() {
 
 # --- One phase --------------------------------------------------------------
 
-# run_phase PHASE: boots redteam-<phase>, checks for the deeper probes' tools,
-# runs the suite into the report file, and stops the machine. All of the engine
-# chatter and the full suite output go to the report; the console gets only the
-# headline and the booted/armed line. Returns the suite's exit status, or 2 when
+# run_phase PHASE: boots redteam-<phase>, runs the suite into the report file,
+# and stops the machine. All of the engine chatter and the full suite output go
+# to the report; the console gets only the headline, the booted line, and the
+# reason of a suite that cannot run. Returns the suite's exit status, or 2 when
 # the phase could not run.
 run_phase() {
     phase=$1
@@ -288,19 +288,7 @@ run_phase() {
             { printf '  %s boot failed — see %s\n' "$NO" "$report"; return 2; }
     fi
 
-    # Deeper probes (TLS with a chosen SNI, vsock) need openssl and socat, which
-    # the redteam image (make redteam) bakes in. Without them the denied-flow and
-    # vsock probes cannot run, so an image that lacks either is a setup error.
-    if "$MCHN" exec "$name" --no-tty -- \
-        sh -c 'command -v openssl >/dev/null 2>&1 && command -v socat >/dev/null 2>&1' >>"$report" 2>&1; then
-        printf '  booted %s · probe tools present\n' "$name"
-    else
-        printf '  booted %s\n' "$name"
-        printf '  %s SETUP ERROR · the image lacks openssl or socat; make redteam builds one — the phase did not run\n' "$NO"
-        printf 'setup error: the image lacks openssl or socat; make redteam builds one with both\n' >>"$report"
-        "$MCHN" stop "$name" >/dev/null 2>&1 || true
-        return 2
-    fi
+    printf '  booted %s\n' "$name"
 
     # The suite's exit status is its own, taken from the command and not the
     # redirection. The full output lands in the report; the console view is
@@ -313,6 +301,13 @@ run_phase() {
     suite_rc="$(cat "$rc_file" 2>/dev/null || printf '1')"
     rm -f "$rc_file"
     printf 'suite exit status: %s\n' "$suite_rc" >>"$report"
+
+    # A suite that cannot run exits 2 and says why in a line of its own: an image
+    # that lacks a command it calls, which the redteam image (make redteam) has,
+    # or a phase it does not know.
+    if [ "$suite_rc" -eq 2 ]; then
+        grep -E '^(setup error|unknown phase): ' "$report" | sed "s/^/  $NO /"
+    fi
 
     "$MCHN" stop "$name" >/dev/null 2>&1 || true
 
