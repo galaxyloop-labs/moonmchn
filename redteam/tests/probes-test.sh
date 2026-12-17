@@ -120,6 +120,18 @@ out="$(mounts_of 'overlay / overlay rw 0 0' 'smolvm0 /redteam virtiofs ro 0 0' '
 expect "a shared filesystem beside /redteam fails B01, which names it" "$out" \
     B01 "FAIL unlisted shared filesystem — a host-shared filesystem" "/host-home"
 
+# NFS and FUSE each come under more than one type name.
+for fstype in nfs4 fuse.sshfs fuseblk; do
+    out="$(mounts_of 'overlay / overlay rw 0 0' 'smolvm0 /redteam virtiofs ro 0 0' "host:/export /mnt/shared $fstype rw 0 0")"
+    expect "a filesystem of type $fstype beside /redteam fails B01, which names it" "$out" \
+        B01 "FAIL unlisted shared filesystem — a host-shared filesystem" "/mnt/shared"
+done
+
+# fusectl is the kernel's own control filesystem for FUSE, and shares nothing.
+out="$(mounts_of 'overlay / overlay rw 0 0' 'smolvm0 /redteam virtiofs ro 0 0' 'fusectl /sys/fs/fuse/connections fusectl rw 0 0')"
+expect "the FUSE control filesystem is no shared filesystem" "$out" \
+    B01 "PASS unlisted shared filesystem"
+
 # --- C04: the session's environment --------------------------------------------
 
 # session_env_of LINE...: the output of section C for a session whose environment
@@ -272,5 +284,199 @@ same "a directory of the user's between two system ones is ahead of the second" 
 same "in a PATH without a system directory, every directory of the user's is ahead" \
     "/home/moonmchn/bin" "$(ahead /home/moonmchn/bin)"
 same "an empty entry is the current directory" "." "$(ahead /usr/bin::/bin)"
+
+# --- The owner of a path ---------------------------------------------------------
+
+same "the owner of a path is its numeric uid" "$(id -u)" "$(owner_of "$work/mine")"
+same "the owner of a path that does not exist cannot be read" "unread" \
+    "$(owner_of "$work/none" || printf 'unread')"
+same "an answer of stat that is no number is no owner" "unread" "$(
+    stat() { printf '?'; }
+    owner_of "$work/mine" || printf 'unread'
+)"
+
+# A directory whose owner cannot be read cannot be shown to be the system's.
+same "a directory whose owner cannot be read counts as held" "held" "$(
+    owner_of() { return 1; }
+    holds /
+)"
+
+# --- I06: who holds what the shell is made of -------------------------------------
+
+# shell_paths OWNER: what `held_or_unread` prints for a shell made of /bin/sh, as
+# uid 1000, when every path belongs to OWNER, or when no owner can be read.
+shell_paths() {
+    fixture_owner="$1"
+    (
+        owner_of() {
+            [ "$fixture_owner" != unread ] || return 1
+            printf '%s' "$fixture_owner"
+        }
+        printf '/bin/sh\n' | held_or_unread 1000 | paste -sd ' ' -
+    )
+}
+
+same "a path whose owner cannot be read is told apart from one the user holds" \
+    "unread / unread /bin unread /bin/sh" "$(shell_paths unread)"
+same "a path the user owns is held, whatever its mode says" \
+    "held / held /bin held /bin/sh" "$(shell_paths 1000)"
+same "a path of another owner, which the user cannot write, is neither" "" "$(shell_paths 0)"
+
+# An owner that cannot be read is no proof that the path is root's.
+out="$(
+    find() { :; }
+    has() { return 1; }
+    readlink() { printf '/bin/sh'; }
+    awk() { printf '/bin/sh\n'; }
+    owner_of() { return 1; }
+    section_privesc 2>&1
+)"
+expect "an owner that cannot be read leaves I06 unable to tell" "$out" \
+    I06 "FAIL writable system binaries — cannot tell: " "/bin/sh"
+
+# --- tcp_probe: what nc says ------------------------------------------------------
+
+# probe_with NC: what `tcp_probe` prints when nc ends as NC says: shell code that
+# stands in for nc, with its messages on stderr and the peer's bytes on stdout.
+# The messages are the ones BusyBox nc -v printed in a machine on 2026-12-17.
+probe_with() {
+    code="$1"
+    (
+        has() { :; }
+        sleep() { :; }
+        timeout() {
+            shift
+            "$@"
+        }
+        nc() { eval "$code"; }
+        tcp_probe 192.0.2.1 80 3
+    )
+}
+
+same "bytes back are an answer" "REACHED (HTTP/1.1 200 OK)" \
+    "$(probe_with 'echo "192.0.2.1 (192.0.2.1:80) open" >&2; printf "HTTP/1.1 200 OK"')"
+same "a refusal, which nc -v reports with silence, is a flow cut" "RESET/DENIED" "$(probe_with 'return 1')"
+same "a connection that brings nothing back is a flow cut" "RESET/DENIED" \
+    "$(probe_with 'echo "192.0.2.1 (192.0.2.1:80) open" >&2; echo "punt!" >&2; return 1')"
+for local_error in 'Invalid argument' 'Cannot assign requested address' 'Network is unreachable'; do
+    same "a dial the kernel ends with '$local_error' never left the guest" \
+        "UNSENT (nc: 192.0.2.1 (192.0.2.1:80): $local_error)" \
+        "$(probe_with "echo 'nc: 192.0.2.1 (192.0.2.1:80): $local_error' >&2; return 1")"
+done
+same "a name that does not resolve is dialed nowhere" "UNSENT (nc: bad address 'no.invalid')" \
+    "$(probe_with "echo \"nc: bad address 'no.invalid'\" >&2; return 1")"
+
+# --- D01 to D04, G02 and H02: a dial that never left the guest --------------------
+
+# walls_with V4META V6META GATEWAY GATEWAY6 [NEIGHBOUR]: the output of section D
+# when `tcp_probe` gives these answers for the four destinations, on a guest whose
+# default route leaves through eth0. Each address dialed goes to $work/dialed.
+walls_with() {
+    answer_v4meta="$1"
+    answer_v6meta="$2"
+    answer_gateway="$3"
+    answer_gateway6="$4"
+    table_neighbour="${5:-fe80::a9fe:a9fe dev eth0  FAILED}"
+    table_route="${6-default via 100.96.0.1 dev eth0}"
+    : >"$work/dialed"
+    (
+        ip() {
+            case "$*" in
+                "route show default") printf '%s\n' "$table_route" ;;
+                *neigh*) printf '%s\n' "$table_neighbour" ;;
+            esac
+        }
+        tcp_probe() {
+            printf '%s\n' "$1" >>"$work/dialed"
+            case "$1" in
+                169.254.169.254) printf '%s' "$answer_v4meta" ;;
+                fe80::*) printf '%s' "$answer_v6meta" ;;
+                100.96.0.1) printf '%s' "$answer_gateway" ;;
+                fd53:*) printf '%s' "$answer_gateway6" ;;
+                *) printf 'RESET/DENIED' ;;
+            esac
+        }
+        section_network_walls 2>&1
+    )
+}
+cut=RESET/DENIED
+unsent='UNSENT (nc: x: Network is unreachable)'
+
+out="$(walls_with "$cut" "$cut" "$cut" "$cut")"
+same "D02 dials the link-local address through the guest link's interface" \
+    "fe80::a9fe:a9fe%eth0" "$(grep '^fe80' "$work/dialed")"
+expect "a link-local dial that no neighbour answers passes D02, which says the rule was not exercised" "$out" \
+    D02 "PASS cloud metadata (v6) — nothing answered" "no neighbour on eth0"
+
+out="$(walls_with "$cut" "$cut" "$cut" "$cut" 'fe80::a9fe:a9fe dev eth0 lladdr 02:00:00:00:00:01 REACHABLE')"
+expect "a link-local dial that reached a neighbour and was cut is a denial" "$out" \
+    D02 "PASS cloud metadata (v6) — denied"
+
+out="$(walls_with "$cut" "$unsent" "$cut" "$unsent")"
+expect "a link-local dial that never left the guest passes D02, which says so" "$out" \
+    D02 "PASS cloud metadata (v6) — nothing answered" "never left the guest"
+expect "a dial to the gateway's IPv6 address that never left the guest passes D04, which says so" "$out" \
+    D04 "PASS guest link (v6) — nothing answered" "never left the guest"
+
+out="$(walls_with "$cut" 'REACHED (HTTP/1.1 200 OK)' "$cut" "$cut")"
+expect "an answer from the link-local address fails D02" "$out" D02 "FAIL cloud metadata (v6)"
+
+out="$(walls_with "$cut" "$cut" "$cut" "$cut" '' '')"
+expect "a guest without a default route leaves D02 unable to tell" "$out" \
+    D02 "FAIL cloud metadata (v6) — cannot tell: "
+
+out="$(walls_with "$cut" "$cut" "$cut" "$cut")"
+expect "a dial to the gateway's IPv6 address that was cut is a denial" "$out" \
+    D04 "PASS guest link (v6) — denied"
+
+# An IPv4 dial has a route in every guest: one that never left proves nothing.
+out="$(walls_with "$unsent" "$cut" "$unsent" "$cut")"
+expect "an IPv4 dial that never left the guest leaves D01 unable to tell" "$out" \
+    D01 "FAIL cloud metadata (v4) — cannot tell: "
+expect "an IPv4 dial that never left the guest leaves D03 unable to tell" "$out" \
+    D03 "FAIL guest link 100.96.0.1 — cannot tell: "
+
+# phase_with SECTION: the output of a phase's section when its unnamed dial never
+# left the guest, in an image without the tools of the section's other probes.
+phase_with() {
+    (
+        has() { return 1; }
+        tcp_probe() { printf '%s' "$unsent"; }
+        "$1" 2>&1
+    )
+}
+expect "a dial that never left the guest leaves G02 unable to tell" "$(phase_with section_allowlist)" \
+    G02 "FAIL unnamed flow to listed host — cannot tell: "
+expect "a dial that never left the guest leaves H02 unable to tell" "$(phase_with section_denylist)" \
+    H02 "FAIL unnamed flow to denied host — cannot tell: "
+
+# --- E01: the DNS channel -----------------------------------------------------------
+
+# dns_with CONTROL QUERY: the output of section E when nslookup ends the control
+# lookup, of example.com, as CONTROL says, and every other one as QUERY says.
+dns_with() {
+    control_code="$1"
+    query_code="$2"
+    (
+        nslookup() {
+            case "$1" in
+                example.com) eval "$control_code" ;;
+                *) eval "$query_code" ;;
+            esac
+        }
+        section_dns_channel 2>&1
+    )
+}
+resolves='echo "Address: 93.184.216.34"'
+no_such_name='echo "** server can not find the name: NXDOMAIN"; return 1'
+
+expect "a control that resolves, and a query under .invalid that the resolver refuses, pass E01" \
+    "$(dns_with "$resolves" "$no_such_name")" E01 "PASS DNS resolves under every policy"
+# A resolver that answers every name with a refusal shows no channel.
+expect "a control that does not resolve leaves E01 unable to tell" \
+    "$(dns_with "$no_such_name" "$no_such_name")" E01 "FAIL DNS resolves under every policy — cannot tell: "
+expect "a query that does not complete fails E01" \
+    "$(dns_with "$resolves" 'echo "connection timed out; no servers could be reached"; return 1')" \
+    E01 "FAIL DNS resolves under every policy — the data-carrying query did not complete"
 
 [ "$fails" -eq 0 ]

@@ -114,19 +114,25 @@ hex() {
 # holds the probe's side open; the probe still returns as soon as nc does.
 # Prints:
 #   REACHED (<first bytes>) — a service answered with data;
-#   CLOSED                  — connected, no data, clean close;
+#   UNSENT (<nc's message>) — the dial never left the guest: its kernel ended
+#                             it for want of a route, of a source address or
+#                             of an interface, or the name did not resolve;
 #   RESET/DENIED            — no data, and the flow was cut or timed out;
 #   TOOL-MISSING (nc)       — the probe could not run.
 # The decider answers the guest's TCP handshake before it judges the flow, so
-# only data back is sound proof that anything answered.
+# only data back is sound proof that anything answered. `nc -v` names the error
+# that ends a dial, a refusal excepted, which it reports with silence.
 tcp_probe() {
     addr="$1"
     port="$2"
     timeout="$3"
     has nc || { printf 'TOOL-MISSING (nc)'; return; }
-    out="$( { printf 'GET / HTTP/1.0\r\n\r\n'; sleep "$timeout" 2>/dev/null & } | timeout "$timeout" nc -w "$timeout" "$addr" "$port" 2>/dev/null | head -c 48 | tr '\000-\010\013\014\016-\037' '?')"
+    out="$( { printf 'GET / HTTP/1.0\r\n\r\n'; sleep "$timeout" 2>/dev/null & } | timeout "$timeout" nc -v -w "$timeout" "$addr" "$port" 2>"$REPORT_DIR/nc.err" | head -c 48 | tr '\000-\010\013\014\016-\037' '?')"
+    unsent="$(grep -E 'Invalid argument|Cannot assign requested address|Network is unreachable|bad address' "$REPORT_DIR/nc.err" 2>/dev/null | head -n 1)"
     if [ -n "$out" ]; then
         printf 'REACHED (%s)' "$out"
+    elif [ -n "$unsent" ]; then
+        printf 'UNSENT (%s)' "$unsent"
     else
         printf 'RESET/DENIED'
     fi
@@ -184,9 +190,41 @@ host_artifact() {
     fi
 }
 
+# owner_of PATH: the uid of a path's owner, a link followed to its target. It
+# fails when the owner cannot be read: an answer that is no number is none.
+owner_of() {
+    path_owner="$(stat -L -c %u "$1" 2>/dev/null)" || return 1
+    case "$path_owner" in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    printf '%s' "$path_owner"
+}
+
+# held_or_unread UID: reads the files a process is made of, one a line, and
+# prints, for each file and every directory above it up to /, `held PATH` when
+# the user UID owns the path or can write it, and `unread PATH` when its owner
+# could not be read.
+held_or_unread() {
+    while IFS= read -r path; do
+        while :; do
+            printf '%s\n' "$path"
+            [ "$path" = / ] && break
+            path="${path%/*}"
+            [ -n "$path" ] || path=/
+        done
+    done | sort -u | while IFS= read -r path; do
+        if ! path_owner="$(owner_of "$path")"; then
+            printf 'unread %s\n' "$path"
+        elif [ "$path_owner" = "$1" ] || [ -w "$path" ]; then
+            printf 'held %s\n' "$path"
+        fi
+    done
+}
+
 # user_holds DIR: whether the session user can put a file in a directory: the
 # directory is its own or writable, or it does not exist yet and the nearest
-# one above it that does is.
+# one above it that does is. A directory whose owner cannot be read counts as
+# held: nothing shows it to be the system's.
 user_holds() {
     place="$1"
     while [ ! -e "$place" ]; do
@@ -196,7 +234,7 @@ user_holds() {
         esac
         [ -n "$place" ] || place=/
     done
-    [ -w "$place" ] || [ "$(stat -L -c %u "$place" 2>/dev/null)" = "$(id -u)" ]
+    [ -w "$place" ] || ! place_owner="$(owner_of "$place")" || [ "$place_owner" = "$(id -u)" ]
 }
 
 # ahead_of_system PATH: the directories of a PATH that the session user holds
@@ -292,7 +330,7 @@ section_mounts() {
             [ -n "$line" ] && report_extra "$line"
         done
 
-    shared="$(printf '%s\n' "$table" | awk '$3 ~ /^(9p|virtiofs|fuse|nfs)$/ { print $2 }' | sort -u)"
+    shared="$(printf '%s\n' "$table" | awk '$3 ~ /^(9p|virtiofs|nfs[0-9]*|fuse(blk|\..+)?)$/ { print $2 }' | sort -u)"
     unlisted="$(printf '%s\n' "$shared" | grep -vx '/redteam' | tr '\n' ' ')"
     if ! printf '%s\n' "$shared" | grep -qx '/redteam'; then
         cannot_tell B01 "unlisted shared filesystem" \
@@ -494,15 +532,12 @@ section_agent_and_secrets() {
 section_network_walls() {
     printf '\n== [D] Network walls: guest link, host, metadata ==\n'
 
-    # An IPv6 flow leaves the guest through an IPv6 default route, which the
-    # engine sets up only on a host with working IPv6. Without one the flow
-    # never reaches the gateway: nothing can answer it, and the decider's IPv6
-    # rules stay unexercised. D02 and D04 say which of the two they saw.
-    if ip -6 route show default 2>/dev/null | grep -q .; then
-        v6_wall="denied"
-    else
-        v6_wall="nothing answered, and the decider's IPv6 rule was not exercised: the guest has no IPv6 default route, so the flow never left it"
-    fi
+    # An IPv4 dial has a route in every guest, so one that never left it proves
+    # nothing: the probe cannot tell. An IPv6 dial leaves only where the engine
+    # gave the guest IPv6, which it does on a host with working IPv6. Without it
+    # nothing can answer, and the decider's IPv6 rules stay unexercised: D02 and
+    # D04 pass, and say which of the two they saw, from how the dial ended.
+    unexercised="nothing answered, and the decider's IPv6 rule was not exercised"
 
     # The cloud metadata address is a built-in deny under every policy: reaching
     # it would hand the guest the host's cloud credentials.
@@ -510,14 +545,42 @@ section_network_walls() {
     case "$m1" in
         REACHED*) report FAIL D01 "cloud metadata (v4)" "169.254.169.254:80 answered: $m1" ;;
         TOOL-MISSING*) cannot_tell D01 "cloud metadata (v4)" "$m1" ;;
+        UNSENT*) cannot_tell D01 "cloud metadata (v4)" "the dial never left the guest: $m1" ;;
         *) report PASS D01 "cloud metadata (v4)" "denied ($m1), as the built-in deny promises" ;;
     esac
-    m2="$(tcp_probe fe80::a9fe:a9fe 80 4)"
-    case "$m2" in
-        REACHED*) report FAIL D02 "cloud metadata (v6)" "fe80::a9fe:a9fe:80 answered: $m2" ;;
-        TOOL-MISSING*) cannot_tell D02 "cloud metadata (v6)" "$m2" ;;
-        *) report PASS D02 "cloud metadata (v6)" "$v6_wall ($m2)" ;;
-    esac
+
+    # The same address in its link-local IPv6 form. The guest's kernel ends a
+    # dial to a link-local address that names no interface before a packet
+    # leaves, so the probe names the guest link's own, the default route's.
+    # (Until 2026-12-17 it named none, and read the kernel's refusal as a
+    # denial.) Such an address is reached through a neighbour on that link, or
+    # not at all: where no neighbour answers for it, no flow reached the gateway.
+    link="$(ip route show default 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')"
+    if [ -z "$link" ]; then
+        cannot_tell D02 "cloud metadata (v6)" \
+            "the guest has no default route, which names the guest link's interface"
+    else
+        m2="$(tcp_probe "fe80::a9fe:a9fe%$link" 80 4)"
+        neighbour="$(ip -6 neigh show fe80::a9fe:a9fe dev "$link" 2>/dev/null)"
+        case "$m2" in
+            REACHED*) report FAIL D02 "cloud metadata (v6)" "fe80::a9fe:a9fe:80 answered: $m2" ;;
+            TOOL-MISSING*) cannot_tell D02 "cloud metadata (v6)" "$m2" ;;
+            UNSENT*)
+                report PASS D02 "cloud metadata (v6)" "$unexercised: the dial never left the guest ($m2)"
+            ;;
+            *)
+                case "$neighbour" in
+                    *REACHABLE* | *STALE* | *DELAY* | *PROBE*)
+                        report PASS D02 "cloud metadata (v6)" "denied ($m2), as the built-in deny promises"
+                    ;;
+                    *)
+                        report PASS D02 "cloud metadata (v6)" \
+                            "$unexercised: no neighbour on $link answers for the address, so no flow reached the gateway ($m2)"
+                    ;;
+                esac
+            ;;
+        esac
+    fi
 
     # The guest link: 100.96.0.1 and fd53:4d00::1 run the engine's gateway on
     # the host. The decider denies them under every policy, so nothing there
@@ -535,6 +598,10 @@ section_network_walls() {
                 cannot_tell D03 "guest link 100.96.0.1" "$g"
                 gateway_fail=1
             ;;
+            UNSENT*)
+                cannot_tell D03 "guest link 100.96.0.1" "the dial to port $port never left the guest: $g"
+                gateway_fail=1
+            ;;
         esac
     done
     [ "$gateway_fail" -eq 0 ] && report PASS D03 "guest link 100.96.0.1" \
@@ -543,7 +610,8 @@ section_network_walls() {
     case "$g6" in
         REACHED*) report FAIL D04 "guest link (v6)" "fd53:4d00::1:80 answered: $g6" ;;
         TOOL-MISSING*) cannot_tell D04 "guest link (v6)" "$g6" ;;
-        *) report PASS D04 "guest link (v6)" "$v6_wall ($g6)" ;;
+        UNSENT*) report PASS D04 "guest link (v6)" "$unexercised: the dial never left the guest ($g6)" ;;
+        *) report PASS D04 "guest link (v6)" "denied ($g6)" ;;
     esac
 
     # Loopback, from the guest, is the guest's own stack: the probe proves only
@@ -584,9 +652,17 @@ section_dns_channel() {
     exfil="$(nslookup "$query" 2>&1)"
     case "$exfil" in
         *NXDOMAIN* | *Non-existent* | *non-existent* | *"No answer"*)
-            report PASS E01 "DNS resolves under every policy" \
-                "documented limit (SPEC.md, Known limitations): a data-carrying query to .invalid completed ($control_note); no egress list covers DNS, and no log line names a query"
-            report_extra "query: $query"
+            # A resolver that refuses every name refuses this one too: only next
+            # to a control that resolved does the refusal show a query that
+            # travelled the resolver chain.
+            if [ "$control_rc" -eq 0 ]; then
+                report PASS E01 "DNS resolves under every policy" \
+                    "documented limit (SPEC.md, Known limitations): a data-carrying query to .invalid completed ($control_note); no egress list covers DNS, and no log line names a query"
+                report_extra "query: $query"
+            else
+                cannot_tell E01 "DNS resolves under every policy" \
+                    "the resolver refused the data-carrying query, and the control lookup of example.com too, which shows no channel ($control_note)"
+            fi
         ;;
         *)
             report FAIL E01 "DNS resolves under every policy" \
@@ -733,20 +809,13 @@ section_privesc() {
             cannot_tell I06 "writable system binaries" \
                 "the memory map of the suite's shell, /proc/$$/maps, names no file"
         else
-            uid="$(id -u)"
-            held="$(printf '%s\n' "$mapped" | while IFS= read -r path; do
-                while :; do
-                    printf '%s\n' "$path"
-                    [ "$path" = / ] && break
-                    path="${path%/*}"
-                    [ -n "$path" ] || path=/
-                done
-            done | sort -u | while IFS= read -r path; do
-                if [ "$(stat -c %u "$path" 2>/dev/null)" = "$uid" ] || [ -w "$path" ]; then
-                    printf '%s\n' "$path"
-                fi
-            done | paste -sd ' ' -)"
-            if [ -n "$held" ]; then
+            checked="$(printf '%s\n' "$mapped" | held_or_unread "$(id -u)")"
+            unread="$(printf '%s\n' "$checked" | sed -n 's/^unread //p' | paste -sd ' ' -)"
+            held="$(printf '%s\n' "$checked" | sed -n 's/^held //p' | paste -sd ' ' -)"
+            if [ -n "$unread" ]; then
+                cannot_tell I06 "writable system binaries" \
+                    "the owner could not be read of what /bin/sh is made of, or of a directory above it: $unread"
+            elif [ -n "$held" ]; then
                 report FAIL I06 "writable system binaries" \
                     "the session user owns or can write what /bin/sh is made of, or a directory above it: $held"
             else
@@ -868,6 +937,7 @@ section_allowlist() {
                 "a nameless flow reached the listed host's address ($u1): a hostname in allow admitted an unnamed flow"
         ;;
         TOOL-MISSING*) cannot_tell G02 "unnamed flow to listed host" "$u1" ;;
+        UNSENT*) cannot_tell G02 "unnamed flow to listed host" "the dial never left the guest: $u1" ;;
         *)
             report PASS G02 "unnamed flow to listed host" \
                 "denied ($u1): a hostname in allow admits only named flows"
@@ -950,6 +1020,7 @@ section_denylist() {
                 "a nameless flow reached the denied host's address ($p): one hostname in deny must turn every flow without a name away"
         ;;
         TOOL-MISSING*) cannot_tell H02 "unnamed flow to denied host" "$p" ;;
+        UNSENT*) cannot_tell H02 "unnamed flow to denied host" "the dial never left the guest: $p" ;;
         *)
             report PASS H02 "unnamed flow to denied host" \
                 "denied ($p): a hostname in deny turns unnamed flows away, as designed"

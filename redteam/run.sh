@@ -210,10 +210,13 @@ verdicts() {
     grep -cE "^\[[A-Z][0-9]+\] $2 " "$1"
 }
 
-# probes PHASE: the ids of the probes that owe a phase a verdict, read from the
-# suite itself, where a probe gives its verdict through `report PASS`, `report
-# FAIL`, `cannot_tell` or `host_artifact`, each naming its id. Sections F, G and
-# H hold the probes of one phase each: open, allowlist and denylist.
+# probes PHASE: the verdicts a phase owes, one a line, read from the suite
+# itself, where a probe gives its verdict through `report PASS`, `report FAIL`,
+# `cannot_tell` or `host_artifact`, each naming its id. A line is an id, and
+# the name the verdict comes under when the call spells one out: a probe that
+# gives two verdicts under one id, each under its own name, owes both. A name
+# built from a variable, or none, leaves the id alone. Sections F, G and H hold
+# the probes of one phase each: open, allowlist and denylist.
 probes() {
     own=""
     case "$1" in
@@ -224,10 +227,18 @@ probes() {
     awk -v own="$own" '
         /^[[:space:]]*#/ { next }
         {
-            while (match($0, /(report (PASS|FAIL)|cannot_tell|host_artifact [^ ]+) [A-Z][0-9][0-9]/)) {
-                id = substr($0, RSTART + RLENGTH - 3, 3)
+            while (match($0, /(report (PASS|FAIL)|cannot_tell|host_artifact [^ ]+) [A-Z][0-9][0-9]( "[^"$]*")?/)) {
+                call = substr($0, RSTART, RLENGTH)
                 $0 = substr($0, RSTART + RLENGTH)
-                if (id !~ /^[FGH]/ || substr(id, 1, 1) == own) print id
+                quote = index(call, "\"")
+                if (quote) {
+                    id = substr(call, quote - 4, 3)
+                    owed = id " " substr(call, quote + 1, length(call) - quote - 1)
+                } else {
+                    id = substr(call, length(call) - 2, 3)
+                    owed = id
+                }
+                if (id !~ /^[FGH]/ || substr(id, 1, 1) == own) print owed
             }
         }' "$GUEST_SUITE" | sort -u
 }
@@ -367,13 +378,19 @@ for phase in $PHASES; do
         counts="$passed_count passed · $failed_count failed"
         shown_passed="$(verdicts "$report" PASS)"
         shown_failed="$(verdicts "$report" FAIL)"
-        silent="$(probes "$phase" | while IFS= read -r id; do
-            grep -qE "^\[$id\] (PASS|FAIL) " "$report" || printf ' %s' "$id"
+        # A verdict's name may go on past the one the suite spells out, as one
+        # that names a port does.
+        silent="$(probes "$phase" | while IFS= read -r owed; do
+            id="${owed%% *}"
+            case "$owed" in
+                *" "*) grep -qF -e "[$id] PASS ${owed#* }" -e "[$id] FAIL ${owed#* }" "$report" || printf '; %s' "$owed" ;;
+                *) grep -qE "^\[$id\] (PASS|FAIL) " "$report" || printf '; %s' "$owed" ;;
+            esac
         done)"
         if [ "$passed_count" -ne "$shown_passed" ] || [ "$failed_count" -ne "$shown_failed" ]; then
             unsound="the summary counts $counts, and the report shows $shown_passed PASS and $shown_failed FAIL lines"
         elif [ -n "$silent" ]; then
-            unsound="no verdict for:$silent"
+            unsound="no verdict for: ${silent#; }"
         elif [ "$failed_count" -eq 0 ] && [ "$phase_rc" -ne 0 ]; then
             unsound="the suite exited with status $phase_rc after a summary without a failed probe"
         fi

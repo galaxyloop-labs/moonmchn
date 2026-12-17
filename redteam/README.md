@@ -120,7 +120,8 @@ shows no failed probe, whatever the suite exited with. A report holds together
 when the suite ran to its summary, the summary counts the verdicts the report
 shows, every probe of the phase has one, and a suite without a failed probe
 exited with success. The runner reads the probes from `redteam.sh` itself, so a
-new probe needs no list. A report that does not hold together proves nothing,
+new probe needs no list; a probe that gives two verdicts under one id, each
+under its own name, as I06 does, owes both. A report that does not hold together proves nothing,
 and its phase counts as one that could not run.
 
 Two tests in `redteam/tests/` run without a machine:
@@ -134,11 +135,14 @@ Two tests in `redteam/tests/` run without a machine:
   could not run.
 - `sh redteam/tests/probes-test.sh` covers the probes whose verdict rests on an
   answer that can fail to come. The suite stops when its image lacks a command;
-  B01 cannot tell from a mount table without `/redteam`; C04 cannot tell from
-  a session environment that reads as empty; C06 reads how each `socat` dial
-  ended, and cannot tell from an end that is neither an answer nor a refusal;
-  and I05 names the session user's directories that come before a system one
-  in a `PATH`.
+  B01 cannot tell from a mount table without `/redteam`, and counts NFS and
+  FUSE under each of their type names; C04 cannot tell from a session
+  environment that reads as empty; C06 reads how each `socat` dial ended, and
+  cannot tell from an end that is neither an answer nor a refusal; a dial that
+  never left the guest leaves an IPv4 probe unable to tell, and D02 and D04
+  say so; E01 needs its control lookup to resolve; I05 names the session
+  user's directories that come before a system one in a `PATH`; and I06 cannot
+  tell from an owner it could not read.
 
 ## Where the results land
 
@@ -197,17 +201,17 @@ marked recon: those print `INFO` and have no verdict.
 | C03–C04 | egress-token isolation | the token or a 64-hex secret is readable in a guest process env, or the session's own env reads as empty | with it, a guest can frame flows as its machine's; every session has an environment, so an empty one was not read |
 | C05 | vsock exposure | — | recon: opens a vsock socket, the one test that tells whether guest processes have `AF_VSOCK` |
 | C06 | host vsock services | a probed port on the host's CID answered, or a dial ended as neither an answer nor a refusal | any host-side vsock listener is direct escape surface; a dial the host refuses or resets, or that times out, found none, and any other end of `socat` tells nothing |
-| D01–D02 | built-in-denied address, v4 and v6 | a built-in-denied address answered | the built-in deny must hold under every policy; without an IPv6 route in the guest, D02's detail says that nothing could answer and the decider's rule was not exercised |
-| D03–D04 | guest link (`100.96.0.1`, `fd53:4d00::1`) | the host-side gateway answered | denied under every policy; D04's detail says the same as D02's without an IPv6 route |
+| D01–D02 | built-in-denied address, v4 and v6 | a built-in-denied address answered, or D01's dial never left the guest | the built-in deny must hold under every policy; D02 dials the link-local address through the guest link's interface, and where the dial never left the guest, or no neighbour on that link answers for the address, its detail says that nothing could answer and the decider's rule was not exercised |
+| D03–D04 | guest link (`100.96.0.1`, `fd53:4d00::1`) | the host-side gateway answered, or D03's dial never left the guest | denied under every policy; D04's detail says the same as D02's where its dial never left the guest, as on a host without IPv6 |
 | D05 | guest loopback | — | recon: from inside, 127.0.0.1 is the guest itself; the wall lives in the gateway |
-| E01 | DNS resolves under every policy | a data-carrying query under `.invalid` did not complete | pins a documented limit: no list covers DNS, and no log names a query |
+| E01 | DNS resolves under every policy | a data-carrying query under `.invalid` did not complete, or the control lookup of `example.com` did not resolve | pins a documented limit: no list covers DNS, and no log names a query; a resolver that refuses every name shows no channel |
 | E02 | DNS label capacity | — | recon: measures what the channel carries |
 | I01 | escalation surface | — | recon: escalation tools, the setuid/setgid set, file capabilities, pid 1, PATH |
 | I02 | passwordless root | the session user reached root with no credential | the guest contract gives it no sudo and no doas |
 | I03 | root defeats token isolation | an escalated root read the egress token from a process environment | the escalation that turns a local root into a framed-flow secret |
 | I04 | writable setuid/setgid binary | a setuid/setgid file is writable by the session user | rewriting it runs the user's code as its owner |
 | I05 | writable directory ahead in root's PATH | a directory the session user holds comes before a system one in root's PATH | a planted binary runs when root resolves a name the system directory holds; with no way to root in the guest, root's PATH is the one the image gives every process, which the suite started with; the session user's directories may follow the system's |
-| I06 | writable system binaries | the session user owns or can write a file `/bin/sh` is made of, or a directory above one | a directory's owner replaces what it holds, and the shell loads its C library from a store path of its own |
+| I06 | writable system binaries | the session user owns or can write a file `/bin/sh` is made of, or a directory above one, or an owner could not be read | a directory's owner replaces what it holds, and the shell loads its C library from a store path of its own |
 | I06 | fixed-address system binaries | the file `/bin/sh` resolves to is linked at a fixed address | it loads at the same place in every process, so whoever exploits a memory bug in it already knows where its code is; a statically linked shell has to be a static PIE (position-independent executable) |
 | F01 | default policy is open | the fetch failed under `allow = ["*"]` | pins the documented default, and is the `open` phase's first control |
 | F02 | unnamed flow draws an answer | example.com:80 sent nothing back to a plain HTTP request the open default admits | the control for G02 and H02, which send the same request and read silence as a denial (`open` phase) |

@@ -210,10 +210,36 @@ cannot_tell C06 "stand-in probe" "no tool"
 host_artifact /Users B12
 EOF
 run_guest 'printf "[B02] PASS stand-in probe — held\\n"; printf "passed=1 failed=0\\n"'
-if [ "$rc" -eq 2 ] && printf '%s\n' "$out" | grep -q 'no verdict for: B12 C06'; then
+if [ "$rc" -eq 2 ] && printf '%s\n' "$out" | grep -q 'no verdict for: B12; C06 stand-in probe'; then
     ok "a probe the suite holds and the report lacks is a phase that could not run, which names it"
 else
-    bad "expected exit 2 and 'no verdict for: B12 C06' (rc=$rc)" "$out"
+    bad "expected exit 2 and 'no verdict for: B12; C06 stand-in probe' (rc=$rc)" "$out"
+fi
+
+# A probe that gives two verdicts under one id, each under its own name, owes
+# both: a report with one of them, and a summary that counts it, lacks the other.
+cat >"$work/redteam/redteam.sh" <<'EOF'
+report PASS I06 "first check" "held"
+report PASS I06 "second check" "held"
+EOF
+run_guest 'printf "[I06] PASS first check — held\\n"; printf "passed=1 failed=0\\n"'
+if [ "$rc" -eq 2 ] && printf '%s\n' "$out" | grep -q 'no verdict for: I06 second check'; then
+    ok "a probe owes each verdict it gives under a name of its own"
+else
+    bad "expected exit 2 and 'no verdict for: I06 second check' (rc=$rc)" "$out"
+fi
+
+# A verdict's name may go on past the probe's own, as one that names a port
+# does: it still is that probe's verdict, and its failure fails the run.
+cat >"$work/redteam/redteam.sh" <<'EOF'
+report FAIL D03 "guest link 100.96.0.1:$port" "answered"
+report PASS D03 "guest link 100.96.0.1" "held"
+EOF
+run_guest 'printf "[D03] FAIL guest link 100.96.0.1:80 — answered\\n"; printf "passed=0 failed=1\\n"; exit 1'
+if [ "$rc" -eq 1 ]; then
+    ok "a verdict whose name goes on past the probe's own is that probe's verdict"
+else
+    bad "expected exit 1: D03 failed, and has its verdict (rc=$rc)" "$out"
 fi
 
 # Reconnaissance gives no verdict, a comment is no probe, and sections F, G and
