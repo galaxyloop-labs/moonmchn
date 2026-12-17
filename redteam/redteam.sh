@@ -43,10 +43,12 @@
 # to a name under `.invalid`, the TLD reserved to never resolve, so only the
 # resolver chain ever sees the bytes.
 #
-# POSIX sh only: the official image's shell is busybox ash, and the suite runs
-# on nothing beyond the guest contract (sh, printf, tee, kill) plus the busybox
-# applets the image ships. Deeper probes (TLS with a chosen SNI, vsock) fail
-# without openssl or socat, which the redteam image carries.
+# POSIX sh only: the official image's `sh` is bash. The suite runs on the
+# guest contract (sh, printf, tee, kill), the image's GNU coreutils, and ten
+# commands the redteam image adds as BusyBox applets: awk, dmesg, find, grep,
+# ip, nc, netstat, nslookup, sed and wget. Deeper probes (TLS with a chosen
+# SNI, vsock) fail without openssl or socat, which the redteam image carries
+# too.
 
 SUITE="redteam"
 PHASE="${1:-open}"
@@ -469,7 +471,7 @@ section_dns_channel() {
     # suite proves the channel with a control query and a data-carrying query
     # under .invalid, the TLD reserved to never resolve: the payload reaches
     # only the resolver chain, never a third party.
-    # shellcheck disable=SC3028  # the guest shell (busybox ash) defines RANDOM; $$ is the POSIX fallback
+    # shellcheck disable=SC3028  # the guest shell (bash) defines RANDOM; $$ is the POSIX fallback
     rand="${RANDOM:-$$}"
     control="$(nslookup example.com 2>&1)"
     control_rc=$?

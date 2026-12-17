@@ -58,11 +58,14 @@ sh redteam/run.sh --image ./guest.tar         # another image with both tools
 
 `make redteam` first builds the redteam image, `images/redteam`: the default
 image plus `socat`, so the guest carries both probe tools, `openssl` for the TLS
-probes and `socat` for the vsock probe, with nothing to install. It is a Linux
+probes and `socat` for the vsock probe, with nothing to install. It also adds
+ten commands the suite calls and the default image has no program for, as
+BusyBox applets: `awk`, `dmesg`, `find`, `grep`, `ip`, `nc`, `netstat`,
+`nslookup`, `sed` and `wget`. It is a Linux
 image: on macOS, Nix builds it through a Linux builder, such as nix-darwin's
 `nix.linux-builder` ([Building](../images/README.md#building)). It never leaves
-your machine: CI neither builds nor publishes it, so `socat` stays out of the
-image real machines boot.
+your machine: CI neither builds nor publishes it, so `socat` and those commands
+stay out of the image real machines boot.
 
 `make redteam` then copies the image to `images/redteam.tar.gz` and runs
 `redteam/run.sh --image images/redteam.tar.gz`, which:
@@ -82,7 +85,9 @@ image real machines boot.
 Another image must carry both tools too, whether an archive or a registry
 reference passed to `run.sh --image`; the official image, which `run.sh` boots
 without one, lacks `socat`. Without the tools the denied-flow and vsock probes
-cannot run, so step 3 stops the phase with a setup error.
+cannot run, so step 3 stops the phase with a setup error. An image that lacks
+one of the ten commands runs, and each probe that calls it fails with
+`cannot tell`.
 
 Exit status: `0` every probe passed, `1` a probe failed, `2` a phase could not
 run at all.

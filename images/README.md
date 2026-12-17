@@ -49,9 +49,19 @@ None.
 
 - The guest contract: the `moonmchn` user (uid 1000, no password), its home as `WORKDIR`,
   `/tmp`.
-- BusyBox with its full set of applets in `/bin`, and `/usr/bin/env`.
+- A system that is root's: GNU coreutils and bash, which is also `sh`, in `/bin`,
+  `/usr/bin/env`, and Nix's configuration and the CA bundle in `/etc`. Each is a file of the
+  image's own, with no link into the store, so the session user replaces nothing a root
+  process runs or trusts.
+- The two programs in `/bin`, `coreutils` and `bash`, are statically linked and position
+  independent: each is one file that loads nothing from the store, at a different address in
+  each process. This bash has no line editing.
+- Beyond coreutils, the shell, Nix and OpenSSL the image ships no command: `grep`, `sed`,
+  `awk`, `find`, `tar`, an editor or a network tool is one `nix profile add` away.
 - Single-user Nix owned by `moonmchn`, with `nix-command` and `flakes` on, and `nixpkgs`
-  pinned to the image's own revision. A one-off install inside a machine:
+  pinned to the image's own revision. Nix and OpenSSL live in the store and reach `PATH`
+  through Nix's default profile, `/nix/var/nix/profiles/default`, after the user's own
+  profile and ahead of `/bin`. A one-off install inside a machine:
 
   ```sh
   nix profile add nixpkgs#ripgrep
@@ -98,8 +108,10 @@ image; no person does.
   stops no other.
 - **Smoke test** (`.github/scripts/images-smoke-test.sh`): the guest contract, the account
   files as regular files (the engine reads them from outside the guest's root), the store's
-  owner, a one-off `nix profile add nixpkgs#hello`, and no layer entry whose path starts with
-  `/` (the engine skips those when it pulls from a registry).
+  owner, a system that is root's with no link into the store, whose programs name no store
+  path and are position independent, a one-off
+  `nix profile add nixpkgs#hello`, and no layer entry whose path starts with `/` (the engine
+  skips those when it pulls from a registry).
 - **Unchanged images stay put:** an image whose platforms' configs equal those the moving tag
   holds is not republished, so the bump republishes only what moved.
 - **Order:** each platform's manifest is pushed under `<tag>-<arch>`, a manifest list joins them
