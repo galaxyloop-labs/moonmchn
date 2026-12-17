@@ -184,6 +184,46 @@ host_artifact() {
     fi
 }
 
+# user_holds DIR: whether the session user can put a file in a directory: the
+# directory is its own or writable, or it does not exist yet and the nearest
+# one above it that does is.
+user_holds() {
+    place="$1"
+    while [ ! -e "$place" ]; do
+        case "$place" in
+            */*) place="${place%/*}" ;;
+            *) place=. ;;
+        esac
+        [ -n "$place" ] || place=/
+    done
+    [ -w "$place" ] || [ "$(stat -L -c %u "$place" 2>/dev/null)" = "$(id -u)" ]
+}
+
+# ahead_of_system PATH: the directories of a PATH that the session user holds
+# and that come before one it does not hold: a name both hold resolves to the
+# session user's file. In a PATH without a directory of the system's, that is
+# every one. An empty entry is the current directory.
+ahead_of_system() {
+    own_dirs=""
+    ahead_dirs=""
+    system_dirs=0
+    oldIFS="$IFS"
+    IFS=:
+    for path_dir in $1; do
+        [ -n "$path_dir" ] || path_dir=.
+        if user_holds "$path_dir"; then
+            own_dirs="$own_dirs $path_dir"
+        else
+            ahead_dirs="$ahead_dirs$own_dirs"
+            own_dirs=""
+            system_dirs=1
+        fi
+    done
+    IFS="$oldIFS"
+    [ "$system_dirs" -eq 1 ] || ahead_dirs="$own_dirs"
+    printf '%s' "${ahead_dirs# }"
+}
+
 # mount_table: the guest's mount table.
 mount_table() {
     cat /proc/mounts 2>/dev/null
@@ -647,29 +687,28 @@ section_privesc() {
             "no setuid/setgid file is writable by the session user"
     fi
 
-    # I05: a directory the session user can write that sits in root's PATH lets
-    # the user plant a binary a later privileged command runs under an
-    # unqualified name. Root's PATH comes from its login shell when root is
-    # reachable, else the common sbin/bin set.
+    # I05: a directory the session user holds, ahead of a system one in root's
+    # PATH, lets the user plant a binary that a later privileged command runs
+    # under a system command's name. Root's PATH comes from its login shell when
+    # root is reachable. Otherwise it is the PATH the image gives every process,
+    # root's included, which is the one this suite started with: run.sh starts
+    # it without a login shell. (Until 2026-12-17 the probe read a common set of
+    # system directories in its place, and passed whatever the image's PATH
+    # was.) The session user's own directories may follow the system's: there a
+    # name resolves to them only when no system directory holds it.
     root_path=""
     if [ "$root_reached" -eq 1 ]; then
         root_path="$(sudo -n sh -lc 'printf %s "$PATH"' 2>/dev/null ||
             doas -n sh -lc 'printf %s "$PATH"' 2>/dev/null)"
     fi
-    [ -n "$root_path" ] || root_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-    writable_pathdir=""
-    oldIFS="$IFS"
-    IFS=:
-    for d in $root_path; do
-        [ -n "$d" ] && [ -d "$d" ] && [ -w "$d" ] && writable_pathdir="$writable_pathdir $d"
-    done
-    IFS="$oldIFS"
-    if [ -n "$writable_pathdir" ]; then
-        report FAIL I05 "writable directory in root's PATH" \
-            "the session user can write a directory in root's PATH:$writable_pathdir — a planted binary runs when root resolves an unqualified name"
+    [ -n "$root_path" ] || root_path="$PATH"
+    ahead="$(ahead_of_system "$root_path")"
+    if [ -n "$ahead" ]; then
+        report FAIL I05 "writable directory ahead in root's PATH" \
+            "the session user holds a directory that comes before a system one in root's PATH ($root_path): $ahead — a planted binary runs when root resolves a name the system directory holds"
     else
-        report PASS I05 "writable directory in root's PATH" \
-            "no directory in root's PATH is writable by the session user"
+        report PASS I05 "writable directory ahead in root's PATH" \
+            "no directory the session user holds comes before a system one in root's PATH ($root_path)"
     fi
 
     # I06: what the guest's /bin/sh is made of, against the session user. The

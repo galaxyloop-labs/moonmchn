@@ -218,4 +218,59 @@ out="$(vsock_with "$connects" "$(says 'connect(5, AF=40 cid:2 port:1024, 16): No
 expect "a host dial that ends without telling leaves C06 unable to tell, with what socat said" "$out" \
     C06 "FAIL host vsock services — cannot tell: " "No buffer space available"
 
+# --- I05: the PATH a root process inherits ---------------------------------------
+
+# same NAME WANT GOT: GOT is WANT.
+same() {
+    if [ "$3" = "$2" ]; then
+        ok "$1"
+    else
+        bad "$1" "expected: $2
+got: $3"
+    fi
+}
+
+# holds DIR: "held" when the session user holds a directory, here the user that
+# runs this test, which must be another one than root.
+holds() {
+    if user_holds "$1"; then
+        printf 'held'
+    else
+        printf 'not held'
+    fi
+}
+
+mkdir "$work/mine"
+same "a directory of the user's own is held" "held" "$(holds "$work/mine")"
+same "a directory that does not exist yet, under one of the user's own, is held" \
+    "held" "$(holds "$work/mine/not/yet/there")"
+same "a system directory is not held" "not held" "$(holds /)"
+same "a directory that does not exist yet, under a system one, is not held" \
+    "not held" "$(holds "/not-there-$$/bin")"
+
+# ahead PATH: the directories `ahead_of_system` names in a PATH, for a session
+# user that holds what sits under /home and /nix, and the current directory.
+ahead() {
+    (
+        user_holds() {
+            case "$1" in
+                /home/* | /nix/* | .) return 0 ;;
+                *) return 1 ;;
+            esac
+        }
+        ahead_of_system "$1"
+    )
+}
+
+same "a PATH that starts at the system's directory has none of the user's ahead of it" \
+    "" "$(ahead /bin:/home/moonmchn/.nix-profile/bin:/nix/var/nix/profiles/default/bin)"
+same "the user's directories that come before /bin are ahead of it" \
+    "/home/moonmchn/.nix-profile/bin /nix/var/nix/profiles/default/bin" \
+    "$(ahead /home/moonmchn/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/bin)"
+same "a directory of the user's between two system ones is ahead of the second" \
+    "/home/moonmchn/bin" "$(ahead /usr/bin:/home/moonmchn/bin:/bin)"
+same "in a PATH without a system directory, every directory of the user's is ahead" \
+    "/home/moonmchn/bin" "$(ahead /home/moonmchn/bin)"
+same "an empty entry is the current directory" "." "$(ahead /usr/bin::/bin)"
+
 [ "$fails" -eq 0 ]
