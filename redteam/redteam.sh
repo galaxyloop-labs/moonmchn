@@ -657,6 +657,29 @@ section_privesc() {
             fi
         fi
     fi
+
+    # I06 once more, for where the shell loads. A program linked at a fixed
+    # address sits at the same place in every process, so whoever exploits a
+    # memory bug in it already knows where its code is. A position-independent
+    # one lets the kernel pick the place at each start. The type field of the
+    # executable's ELF (Executable and Linkable Format) header says which: 2 for
+    # a fixed address, 3 for position independent. A statically linked shell is
+    # fixed unless it is linked as a static PIE (position-independent
+    # executable). It reads the file and writes nothing.
+    case "$(od -An -tu2 -j16 -N2 "$shell" 2>/dev/null | tr -d ' ')" in
+        3)
+            report PASS I06 "fixed-address system binaries" \
+                "$shell is position independent: the kernel is free to load /bin/sh at a different address in each process"
+            ;;
+        2)
+            report FAIL I06 "fixed-address system binaries" \
+                "$shell is linked at a fixed address: /bin/sh loads at the same place in every process"
+            ;;
+        *)
+            cannot_tell I06 "fixed-address system binaries" \
+                "the ELF type of ${shell:-/bin/sh} could not be read"
+            ;;
+    esac
 }
 
 # ---------------------------------------------------------------------------
