@@ -59,9 +59,9 @@ sh redteam/run.sh --image ./guest.tar         # another image with the suite's c
 `make redteam` first builds the redteam image, `images/redteam`: the default
 image plus `socat`, so the guest carries both probe tools, `openssl` for the TLS
 probes and `socat` for the vsock probe, with nothing to install. It also adds
-ten commands the suite calls and the default image has no program for, as
+twelve commands the suite calls and the default image has no program for, as
 BusyBox applets: `awk`, `dmesg`, `find`, `grep`, `ip`, `nc`, `netstat`,
-`nslookup`, `sed` and `wget`. It is a Linux
+`nslookup`, `script`, `sed`, `unshare` and `wget`. It is a Linux
 image: on macOS, Nix builds it through a Linux builder, such as nix-darwin's
 `nix.linux-builder` ([Building](../images/README.md#building)). It never leaves
 your machine: CI neither builds nor publishes it, so `socat` and those commands
@@ -141,8 +141,10 @@ Two tests in `redteam/tests/` run without a machine:
   cannot tell from an end that is neither an answer nor a refusal; a dial that
   never left the guest leaves an IPv4 probe unable to tell, and D02 and D04
   say so; E01 needs its control lookup to resolve; I05 names the session
-  user's directories that come before a system one in a `PATH`; and I06 cannot
-  tell from an owner it could not read.
+  user's directories that come before a system one in a `PATH`; I06 cannot
+  tell from an owner it could not read; and I07 cannot tell without its control,
+  a session user's shell that finds the planted terminal, or without a user
+  namespace.
 
 ## Where the results land
 
@@ -213,6 +215,7 @@ marked recon: those print `INFO` and have no verdict.
 | I05 | writable directory ahead in root's PATH | a directory the session user holds comes before a system one in root's PATH | a planted binary runs when root resolves a name the system directory holds; with no way to root in the guest, root's PATH is the one the image gives every process, which the suite started with; the session user's directories may follow the system's |
 | I06 | writable system binaries | the session user owns or can write a file `/bin/sh` is made of, or a directory above one, or an owner could not be read | a directory's owner replaces what it holds, and the shell loads its C library from a store path of its own |
 | I06 | fixed-address system binaries | the file `/bin/sh` resolves to is linked at a fixed address | it loads at the same place in every process, so whoever exploits a memory bug in it already knows where its code is; a statically linked shell has to be a static PIE (position-independent executable) |
+| I07 | terminal descriptions root takes from the user | a shell run as root of a user namespace finds a terminal description `TERMINFO` points at, or the session user's shell does not find it, or no user namespace can be made | ncurses reads `TERMINFO`, `TERMINFO_DIRS` and `~/.terminfo` before `/usr/share/terminfo`, so a root shell that inherits one parses what the session user wrote; the session user's own shell finding it is the control |
 | F01 | default policy is open | the fetch failed under `allow = ["*"]` | pins the documented default, and is the `open` phase's first control |
 | F02 | unnamed flow draws an answer | example.com:80 sent nothing back to a plain HTTP request the open default admits | the control for G02 and H02, which send the same request and read silence as a denial (`open` phase) |
 | F03 | named flow draws an answer | a TLS hello naming www.wikipedia.org was cut under the open default | the control for G03, which sends the same hello (`open` phase) |

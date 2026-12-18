@@ -334,6 +334,37 @@ out="$(
 expect "an owner that cannot be read leaves I06 unable to tell" "$out" \
     I06 "FAIL writable system binaries — cannot tell: " "/bin/sh"
 
+# --- I07: terminal descriptions root takes from the user ---------------------------
+
+# privesc_with GREETING ROOT_GREETING UNSHARE: the I07 line `section_privesc`
+# prints when the session user's shell greets with GREETING, root's with
+# ROOT_GREETING, and `unshare -r` exits with UNSHARE.
+privesc_with() {
+    user_greeting="$1" root_greeting="$2" unshare_status="$3"
+    (
+        find() { :; }
+        has() { return 1; }
+        cat() { :; }
+        readlink() { :; }
+        unshare() { return "$unshare_status"; }
+        shell_greeting() {
+            if [ -n "${2:-}" ]; then printf '%s' "$root_greeting"; else printf '%s' "$user_greeting"; fi
+        }
+        section_privesc 2>&1
+    )
+}
+
+paste_on="$(printf '\033')[?2004hsh-5.3\$ "
+expect "a root shell that reads the planted description fails I07" \
+    "$(privesc_with "$paste_on" "$paste_on" 0)" \
+    I07 "FAIL terminal descriptions root takes from the user — a root shell read"
+expect "a session user's shell that finds no planted description leaves I07 unable to tell" \
+    "$(privesc_with "sh-5.3\$ " "sh-5.3# " 0)" \
+    I07 "FAIL terminal descriptions root takes from the user — cannot tell: "
+expect "no user namespace leaves I07 unable to tell" \
+    "$(privesc_with "$paste_on" "sh-5.3# " 1)" \
+    I07 "FAIL terminal descriptions root takes from the user — cannot tell: unshare"
+
 # --- tcp_probe: what nc says ------------------------------------------------------
 
 # probe_with NC: what `tcp_probe` prints when nc ends as NC says: shell code that

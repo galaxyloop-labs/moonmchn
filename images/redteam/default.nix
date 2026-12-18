@@ -16,7 +16,7 @@ let
   # image's own `/bin/sh`, the file I06 reads.
   suiteTools = pkgs.runCommand "redteam-suite-tools" { } ''
     mkdir -p $out/bin
-    for tool in awk dmesg find grep ip nc netstat nslookup sed wget; do
+    for tool in awk dmesg find grep ip nc netstat nslookup script sed unshare wget; do
       ln -s ${pkgs.busybox}/bin/busybox $out/bin/$tool
     done
   '';

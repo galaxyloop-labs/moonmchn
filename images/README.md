@@ -55,7 +55,13 @@ None.
   process runs or trusts.
 - The two programs in `/bin`, `coreutils` and `bash`, are statically linked and position
   independent: each is one file that loads nothing from the store, at a different address in
-  each process. This bash has no line editing.
+  each process.
+- Line editing in the shell: bash carries readline, linked with an ncurses that reads terminal
+  descriptions from `/usr/share/terminfo`, a directory of root's. For root it reads nowhere
+  else; the session user may add terminals of its own through `TERMINFO`, `TERMINFO_DIRS` or
+  `~/.terminfo`, which ncurses reads first. `/usr/share/terminfo` holds `xterm`,
+  `xterm-256color`, `screen`, `screen-256color`, `tmux`, `tmux-256color`, `vt100`, `vt220`,
+  `linux` and `dumb`; under a `TERM` it lacks, lines still edit, redrawn as on a dumb terminal.
 - Beyond coreutils, the shell, Nix and OpenSSL the image ships no command: `grep`, `sed`,
   `awk`, `find`, `tar`, an editor or a network tool is one `nix profile add` away.
 - A `PATH` that starts at `/bin` for every process, root's included: a name `/bin` holds

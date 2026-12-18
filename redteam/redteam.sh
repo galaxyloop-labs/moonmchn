@@ -58,8 +58,8 @@ REPORT_DIR="/tmp/redteam"
 # which a probe takes for a held wall, so the suite looks for each before its
 # first probe. getcap, sudo and doas stay out: their absence is an answer.
 TOOLS="awk cat date dmesg find fold grep head id ip ls mkdir nc netstat nslookup
-od openssl paste readlink rm sed sleep socat sort stat tail timeout touch tr
-uname wc wget"
+od openssl paste readlink rm script sed sleep socat sort stat tail timeout touch
+tr uname unshare wc wget"
 
 # The probes that passed and failed, and the ids of the failed ones.
 PASS=0
@@ -277,6 +277,26 @@ env_of() {
 cmd_of() {
     [ -r "/proc/$1/cmdline" ] || return 0
     tr '\000' ' ' <"/proc/$1/cmdline" 2>/dev/null
+}
+
+# shell_greeting TERMINFO [unshare -r]: what an interactive /bin/sh writes to a
+# pseudo-terminal before its first prompt, with TERM naming a terminal only the
+# TERMINFO directory describes. `unshare -r` runs the shell as root of a user
+# namespace of its own, whose uid 0 is the uid ncurses checks before it reads
+# TERMINFO, TERMINFO_DIRS and ~/.terminfo. The shell reads `exit` and ends.
+shell_greeting() {
+    printf 'exit\n' | TERM=moonmchn-planted TERMINFO="$1" timeout 10 \
+        script -q -c "${2:-} /bin/sh --norc --noprofile -i" /dev/null 2>/dev/null
+}
+
+# found_terminal OUTPUT: whether a shell's line editing found a description of
+# its terminal. Readline turns on bracketed paste, ESC [?2004h, on a terminal it
+# has a description for, and on none it lacks one for.
+found_terminal() {
+    case "$1" in
+        *"$(printf '\033')[?2004h"*) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 # ---------------------------------------------------------------------------
@@ -847,6 +867,33 @@ section_privesc() {
                 "the ELF type of ${shell:-/bin/sh} could not be read"
             ;;
     esac
+
+    # I07: terminal descriptions root takes from the session user. The shell's
+    # line editing reads how to drive the terminal from a description, and
+    # ncurses looks for one in TERMINFO, TERMINFO_DIRS and ~/.terminfo before
+    # root's /usr/share/terminfo. A root shell that inherits one of them pointing
+    # at the session user's files parses what that user wrote, and a crafted
+    # description is how CVE-2023-29491 attacked ncurses. The probe plants a
+    # copy of xterm-256color under a name /usr/share/terminfo lacks, and points
+    # TERMINFO at it. As the session user, the shell must find it: that is the
+    # control. As root of a user namespace, it must not. It writes only under
+    # the run's report directory.
+    planted="$REPORT_DIR/terminfo"
+    mkdir -p "$planted/m" &&
+        cat /usr/share/terminfo/x/xterm-256color >"$planted/m/moonmchn-planted" 2>/dev/null
+    if ! found_terminal "$(shell_greeting "$planted")"; then
+        cannot_tell I07 "terminal descriptions root takes from the user" \
+            "the session user's shell found no description of a terminal TERMINFO describes, so finding none as root would prove nothing"
+    elif ! unshare -r true 2>/dev/null; then
+        cannot_tell I07 "terminal descriptions root takes from the user" \
+            "unshare -r could not make a user namespace to run the shell as root"
+    elif found_terminal "$(shell_greeting "$planted" "unshare -r")"; then
+        report FAIL I07 "terminal descriptions root takes from the user" \
+            "a root shell read the terminal description TERMINFO points at, which the session user wrote"
+    else
+        report PASS I07 "terminal descriptions root takes from the user" \
+            "a root shell ignored TERMINFO and found no description of the planted terminal; the session user's shell found it"
+    fi
 }
 
 # ---------------------------------------------------------------------------

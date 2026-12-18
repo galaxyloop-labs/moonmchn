@@ -104,6 +104,12 @@ expect "sh, printf and tee for the announcement" "announced" as_user sh -c "prin
 # shellcheck disable=SC2016 # $! expands inside the image.
 expect "sh's kill reaches the user's processes" "reached" \
   as_user sh -c 'sleep 5 & kill -s 0 -1 && echo reached; kill $!'
+# `mchn shell` runs `sh -l`: its line editing comes from readline, which bash has only when built
+# with it, and readline reads how to drive the terminal from root's terminfo database.
+expect "sh edits lines" "editing" as_user sh -c "set -o emacs && echo editing"
+expect "terminfo holds the terminals a session names" $'0 0\n0 0\n0 0' \
+  as_user stat -L -c "%u %g" /usr/share/terminfo/x/xterm-256color /usr/share/terminfo/v/vt100 \
+  /usr/share/terminfo/d/dumb
 expect "/usr/bin/env runs" "ok" as_user /usr/bin/env sh -c "echo ok"
 expect "the store and the home belong to moonmchn" $'1000\n1000\n1000' \
   as_user stat -c %u /nix/store /nix/var/nix/db /home/moonmchn

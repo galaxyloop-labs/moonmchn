@@ -71,17 +71,74 @@ let
       })
   );
 
+  # Where root's terminfo database lives, the one directory the shell's ncurses reads.
+  terminfo = "/usr/share/terminfo";
+
+  # The terminals copied into `terminfo` from nixpkgs' own database: what a terminal emulator,
+  # tmux or screen names in TERM, the Linux console's, and dumb for anything else.
+  terminals = [
+    "d/dumb"
+    "l/linux"
+    "s/screen"
+    "s/screen-256color"
+    "t/tmux"
+    "t/tmux-256color"
+    "v/vt100"
+    "v/vt220"
+    "x/xterm"
+    "x/xterm-256color"
+  ];
+
+  # ncurses for the shell's line editing, as a static library whose built-in list of terminal
+  # descriptions is `terminfo` alone. Built as nixpkgs builds it, it reads them from its own
+  # store path, which the session user could create; built static, from four system
+  # directories, three of them absent from the image, where whoever creates one places the
+  # descriptions.
+  #
+  # ncurses also looks in TERMINFO, TERMINFO_DIRS and ~/.terminfo, before that list. For root
+  # it does not: `--disable-root-environ` turns those lookups off in a process whose real or
+  # effective uid is 0, so a root shell that inherits one pointing at the session user's files
+  # still reads root's `terminfo`, and parses no description that user wrote (CVE-2023-29491
+  # attacked ncurses with a crafted one). configure honours the flag only on a build machine
+  # its "conventional multiuser system" check passes, which reads that machine's
+  # `/etc/passwd`; `cf_cv_multiuser=yes` gives the answer, whatever the builder. The session
+  # user keeps the three lookups: they read only files of that user's own, for that user's
+  # shell, and are how it adds a terminal `terminfo` lacks. Redteam probe I07 holds both.
+  ncurses =
+    (pkgs.pkgsMusl.ncurses.override {
+      enableStatic = true;
+      withCxx = false;
+    }).overrideAttrs
+      (old: {
+        configureFlags =
+          builtins.filter (flag: !(pkgs.lib.hasPrefix "--with-terminfo-dirs=" flag)) old.configureFlags
+          ++ [
+            "--with-terminfo-dirs=${terminfo}"
+            "--with-default-terminfo-dir=${terminfo}"
+            "--disable-root-environ"
+            "cf_cv_multiuser=yes"
+          ];
+        # The default directory is also where `make install` compiles the database to, which the
+        # build sandbox has no `/usr` for. The database goes to the package's own output; the
+        # library still reads `terminfo`, and the image copies its entries from nixpkgs' ncurses.
+        installFlags = (old.installFlags or [ ]) ++ [ "ticdir=${placeholder "out"}/share/terminfo" ];
+      });
+
   # bash as `/bin/sh`. The daemon ends a machine's sessions with `kill -s HUP -1`, which bash's
-  # builtin takes and dash's refuses. This is the build without line editing: readline reads
-  # the terminal database from a store path, which the session user could create. For the
-  # same reason the two store paths nixpkgs compiles into bash go back to bash's own
-  # defaults, outside the store: its debugger's start file, and the directories it searches
-  # for loadable builtins, which a static program cannot load.
+  # builtin takes and dash's refuses. Its line editing is the readline bash carries in its own
+  # source, linked with the ncurses above. The two store paths nixpkgs compiles into bash go
+  # back to bash's own defaults, outside the store: its debugger's start file, and the
+  # directories it searches for loadable builtins, which a static program cannot load.
   bash = staticPie (
+    # Built from the package nixpkgs builds without line editing: it takes the bison of musl's
+    # bootstrap, which the binary cache holds, where the interactive package takes one the cache
+    # lacks, and whose test suite fails on a loaded builder.
     pkgs.pkgsMusl.bashNonInteractive.overrideAttrs (old: {
-      configureFlags = old.configureFlags ++ [
+      configureFlags = builtins.filter (flag: flag != "--disable-readline") old.configureFlags ++ [
+        "--with-curses"
         "DEBUGGER_START_FILE=/usr/local/share/bashdb/bashdb-main.inc"
       ];
+      buildInputs = [ ncurses ];
       env = old.env // {
         NIX_CFLAGS_COMPILE = old.env.NIX_CFLAGS_COMPILE + " -UDEFAULT_LOADABLE_BUILTINS_PATH";
       };
@@ -159,10 +216,10 @@ pkgs.dockerTools.buildLayeredImage {
   includeStorePaths = false;
   includeNixDB = true;
 
-  # The system is root's: coreutils, bash as `sh`, `/usr/bin/env` for `#!/usr/bin/env` scripts,
-  # the login profile, Nix's configuration and the CA bundle are copied in as files of its own.
-  # A link into the store would hand them to the session user, since whoever owns a directory
-  # replaces what it holds.
+  # The system is root's: coreutils, bash as `sh` and its terminfo, `/usr/bin/env` for
+  # `#!/usr/bin/env` scripts, the login profile, Nix's configuration and the CA bundle are
+  # copied in as files of its own. A link into the store would hand them to the session user,
+  # since whoever owns a directory replaces what it holds.
   #
   # The store and its database belong to the contract user, as a single-user install's do, so
   # its Nix can add packages without root.
@@ -170,6 +227,10 @@ pkgs.dockerTools.buildLayeredImage {
     mkdir -p ./bin ./usr/bin ./etc/nix
     cp -a ${coreutils}/bin/. ./bin
     cp ${bash}/bin/bash ./bin/bash
+    mkdir -p .${terminfo}
+    for terminal in ${toString terminals}; do
+      install -D -m 644 ${pkgs.ncurses}/share/terminfo/$terminal .${terminfo}/$terminal
+    done
     ln -s bash ./bin/sh
     ln -s /bin/env ./usr/bin/env
     cp ${loginProfile} ./etc/profile
