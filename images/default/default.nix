@@ -6,6 +6,9 @@
   image,
   # Packages stacked on top of the default set, for an image built from this one.
   extraPackages ? [ ],
+  # The image's `org.opencontainers.image.description` label; an image built from this one
+  # names itself.
+  description ? "Moon MCHN's default machine",
 }:
 let
   # The image's copy of the CA bundle `cacert` ships, pointed at by the SSL_CERT_FILE family
@@ -256,7 +259,7 @@ pkgs.dockerTools.buildLayeredImage {
     Labels = {
       "org.opencontainers.image.source" = "https://github.com/galaxyloop-labs/moonmchn";
       "org.opencontainers.image.licenses" = "Apache-2.0";
-      "org.opencontainers.image.description" = "Moon MCHN's default machine";
+      "org.opencontainers.image.description" = description;
     };
   };
 }

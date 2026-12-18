@@ -32,4 +32,5 @@ import ../default/default.nix {
     pkgs.socat
     suiteTools
   ];
+  description = "Moon MCHN's redteam machine";
 }
