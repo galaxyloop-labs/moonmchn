@@ -36,6 +36,48 @@ as_user() { docker run --rm "$image" "$@"; }
 as_root() { docker run --rm --user 0 "$image" "$@"; }
 config() { docker image inspect --format "$1" "$image"; }
 
+# The image ships GNU coreutils and a shell, with no grep, sed or find: a check that needs one
+# runs it here, on what the image prints.
+
+# moonmchn's password field in the shadow file.
+shadow_password() { as_root cat /etc/shadow | grep '^moonmchn:' | cut -d: -f2; }
+
+# Prints every path outside moonmchn's own directories that ends at a file of moonmchn's, each
+# link followed to its target. Whoever owns a directory replaces what it holds, so a system
+# path that leads into the store hands what a root process runs or trusts to moonmchn. The
+# walk stays on the root filesystem, so it leaves out what the runtime mounts, /proc among it.
+# shellcheck disable=SC2016 # the walk runs in the image's shell.
+paths_ending_at_moonmchn() {
+  as_root sh -c '
+    root=$(stat -c %d /)
+    walk() {
+      for path in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        [ -e "$path" ] || continue
+        case $path in /nix | /home/moonmchn | /tmp) continue ;; esac
+        [ "$(stat -L -c %u "$path")" = 1000 ] && echo "$path"
+        [ -d "$path" ] && [ ! -L "$path" ] && [ "$(stat -c %d "$path")" = "$root" ] && walk "$path"
+      done
+    }
+    walk ""'
+}
+
+# Writes out root's programs, the files of /bin that are no links, one after the other.
+# shellcheck disable=SC2016 # the loop runs in the image's shell.
+programs() { as_user sh -c 'for file in /bin/*; do [ -L "$file" ] || cat "$file"; done'; }
+
+# Counts the lines of root's programs that name a store path. A path a program names is one it
+# may read or run, and moonmchn can create any path in the store.
+store_paths_named() { programs | grep -c /nix/store; }
+
+# Prints the ELF type of root's programs: 3 is position independent, which lets the kernel load
+# a program at a different address in each process, and 2 is a fixed address. A statically
+# linked program is fixed unless it is linked as a static PIE.
+# shellcheck disable=SC2016 # the loop runs in the image's shell.
+program_types() {
+  as_user sh -c 'for file in /bin/*; do [ -L "$file" ] || od -An -tu2 -j16 -N2 "$file"; done' |
+    tr -d ' ' | sort -u
+}
+
 # Counts the entries, across every layer of the archive, whose path starts with `/`. smolvm
 # unpacks a registry image layer by layer and skips each such entry with a warning; Docker strips
 # the `/` and keeps it, so no check run in Docker sees the loss.
@@ -48,22 +90,47 @@ absolute_entries() {
 expect "the contract user" "uid=1000(moonmchn) gid=1000(moonmchn) groups=1000(moonmchn)" as_user id moonmchn
 expect "the default user is moonmchn" "moonmchn" as_user id -un
 expect "sessions start in the home" "/home/moonmchn" as_user pwd
-expect "moonmchn has no password" "!" as_root sh -c "grep '^moonmchn:' /etc/shadow | cut -d: -f2"
+expect "moonmchn has no password" "!" shadow_password
 expect "the shadow file is root's alone" "0 600" as_user stat -c "%u %a" /etc/shadow
 # The engine reads the account files from outside the guest's root, where a symlink into
 # /nix/store resolves to nothing; Docker resolves it inside, so check the file type itself.
-expect "the account files are regular files" "regular file regular file regular file regular file" \
-  as_user sh -c "stat -c %F /etc/passwd /etc/group /etc/shadow /etc/nsswitch.conf | tr '\n' ' ' | sed 's/ \$//'"
+expect "the account files are regular files" $'regular file\nregular file\nregular file\nregular file' \
+  as_user stat -c %F /etc/passwd /etc/group /etc/shadow /etc/nsswitch.conf
 expect "no sudo, no doas" "none" as_user sh -c "command -v sudo || command -v doas || echo none"
 expect "sh, printf and tee for the announcement" "announced" as_user sh -c "printf announced | tee /dev/null"
+# The daemon ends the sessions with `kill -s HUP -1`, run by the image's `sh`, whose kill has to
+# take a signal by name and the process -1; dash's refuses the latter. Signal 0 delivers nothing
+# and reports whether a process was there to take it, which the sleep makes sure of.
+# shellcheck disable=SC2016 # $! expands inside the image.
+expect "sh's kill reaches the user's processes" "reached" \
+  as_user sh -c 'sleep 5 & kill -s 0 -1 && echo reached; kill $!'
+# `mchn shell` runs `sh -l`: its line editing comes from readline, which bash has only when built
+# with it, and readline reads how to drive the terminal from root's terminfo database.
+expect "sh edits lines" "editing" as_user sh -c "set -o emacs && echo editing"
+expect "terminfo holds the terminals a session names" $'0 0\n0 0\n0 0' \
+  as_user stat -L -c "%u %g" /usr/share/terminfo/x/xterm-256color /usr/share/terminfo/v/vt100 \
+  /usr/share/terminfo/d/dumb
 expect "/usr/bin/env runs" "ok" as_user /usr/bin/env sh -c "echo ok"
-expect "the store and the home belong to moonmchn" "1000 1000 1000" \
-  as_user sh -c "stat -c %u /nix/store /nix/var/nix/db /home/moonmchn | tr '\n' ' ' | sed 's/ \$//'"
+expect "the store and the home belong to moonmchn" $'1000\n1000\n1000' \
+  as_user stat -c %u /nix/store /nix/var/nix/db /home/moonmchn
+expect "the system is root's, with no link into the store" "" paths_ending_at_moonmchn
+expect "root's programs name no store path" "0" store_paths_named
+expect "root's programs are position independent" "3" program_types
 expect "a shared /tmp" "1777" as_user stat -c %a /tmp
 expect "no entrypoint and no cmd" "null null" config "{{json .Config.Entrypoint}} {{json .Config.Cmd}}"
 expect "every layer names its files relatively" "0" absolute_entries
-# shellcheck disable=SC2016 # $PATH expands inside the image, from its config.
-expect "one-off installs reach PATH" "/home/moonmchn/.nix-profile/bin:/bin" as_user sh -c 'echo "$PATH"'
+# The config gives every process one PATH, root's included, with /bin first: a name /bin holds
+# resolves to root's file, whoever asks. /etc/profile, which a login shell reads and `mchn
+# shell` opens one, puts moonmchn's own programs first, for moonmchn alone.
+# shellcheck disable=SC2016 # $PATH expands inside the image.
+expect "the config's PATH starts at /bin, and one-off installs reach it" \
+  "/bin:/home/moonmchn/.nix-profile/bin:/nix/var/nix/profiles/default/bin" as_user sh -c 'echo "$PATH"'
+# shellcheck disable=SC2016 # $PATH expands inside the image.
+expect "a login shell puts moonmchn's own programs first" \
+  "/home/moonmchn/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/bin" as_user sh -l -c 'echo "$PATH"'
+# shellcheck disable=SC2016 # $PATH expands inside the image.
+expect "a login shell leaves root's PATH at /bin first" \
+  "/bin:/home/moonmchn/.nix-profile/bin:/nix/var/nix/profiles/default/bin" as_root sh -l -c 'echo "$PATH"'
 expect "a one-off install works" "Hello, world!" \
   as_user sh -c "nix profile add nixpkgs#hello >/dev/null 2>&1 && hello"
 

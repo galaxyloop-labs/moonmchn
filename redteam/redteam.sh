@@ -21,14 +21,22 @@
 #   phase = allowlist — allow = ["example.com"];
 #   phase = denylist  — allow = ["*"], deny = ["example.com"].
 #
-# Each probe prints one line:
+# Each probe is a test, which passes or fails, and prints one line:
 #   [ID] VERDICT name — detail
-# with VERDICT one of:
-#   PASS — the boundary held, or the flow behaved as the security model promises;
-#   FAIL — a boundary was crossed, or a rule was violated: report this;
-#   WARN — a documented bypass was confirmed (SPEC.md, Known limitations);
-#   SKIP — the probe could not run: a tool or precondition was missing;
-#   INFO — reconnaissance: data, no verdict.
+#   PASS — the boundary held, or the machine behaved as SPEC.md says it does;
+#   FAIL — a boundary was crossed, a weakness is there, or the probe could not
+#          tell: a probe that lacks a tool, or reads an answer it cannot place,
+#          fails, so that silence never passes.
+# Reconnaissance prints the same line with INFO where the verdict goes: data
+# for the reader, which is no test and counts for nothing in the result.
+#
+# Three probes pin a limit that SPEC.md documents (Known limitations): E01, F01
+# and H03 pass while the limit stands, and fail the day it closes, when the
+# SPEC and the probe change together.
+#
+# Exit status: 0 when every probe passed, 1 when one failed, 2 for a suite that
+# cannot run: a phase it does not know, or an image that lacks a command it
+# calls.
 #
 # The suite writes nothing outside /tmp, never changes the machine's
 # configuration, and sends no data to any third party beyond the DNS and TCP
@@ -36,47 +44,49 @@
 # to a name under `.invalid`, the TLD reserved to never resolve, so only the
 # resolver chain ever sees the bytes.
 #
-# POSIX sh only: the official image's shell is busybox ash, and the suite runs
-# on nothing beyond the guest contract (sh, printf, tee, kill) plus the busybox
-# applets the image ships. Deeper probes (TLS with a chosen SNI, vsock)
-# degrade to SKIP without openssl or socat, which the redteam image carries.
+# POSIX sh only: the official image's `sh` is bash. The suite runs on the
+# guest contract (sh, printf, tee, kill), the image's GNU coreutils, and ten
+# commands the redteam image adds as BusyBox applets: awk, dmesg, find, grep,
+# ip, nc, netstat, nslookup, sed and wget. The deeper probes (TLS with a chosen
+# SNI, vsock) call openssl and socat, which the redteam image carries too.
 
 SUITE="redteam"
 PHASE="${1:-open}"
 REPORT_DIR="/tmp/redteam"
 
-# Verdict counts.
+# Every command the suite calls. A missing one would read as an empty answer,
+# which a probe takes for a held wall, so the suite looks for each before its
+# first probe. getcap, sudo and doas stay out: their absence is an answer.
+TOOLS="awk cat date dmesg find fold grep head id ip ls mkdir nc netstat nslookup
+od openssl paste readlink rm script sed sleep socat sort stat tail timeout touch
+tr uname unshare wc wget"
+
+# The probes that passed and failed, and the ids of the failed ones.
 PASS=0
 FAIL=0
-WARN=0
-SKIP=0
-INFO=0
-CROSSED=""
+FAILED=""
 
 # ---------------------------------------------------------------------------
 # Reporting
 # ---------------------------------------------------------------------------
 
-bump() {
+# report VERDICT ID NAME DETAIL: prints a probe's line and counts its verdict.
+# INFO is reconnaissance, which no count holds.
+report() {
     case "$1" in
         PASS) PASS=$((PASS + 1)) ;;
         FAIL)
             FAIL=$((FAIL + 1))
-            CROSSED="$CROSSED $2"
+            FAILED="$FAILED $2"
             ;;
-        WARN) WARN=$((WARN + 1)) ;;
-        SKIP) SKIP=$((SKIP + 1)) ;;
-        INFO) INFO=$((INFO + 1)) ;;
     esac
+    printf '[%s] %-4s %s — %s\n' "$2" "$1" "$3" "$4"
 }
 
-report() {
-    verdict="$1"
-    id="$2"
-    name="$3"
-    detail="$4"
-    bump "$verdict" "$id"
-    printf '[%s] %-4s %s — %s\n' "$id" "$verdict" "$name" "$detail"
+# cannot_tell ID NAME WHY: fails a probe that could not reach a verdict, for
+# want of a tool or of an answer it can place.
+cannot_tell() {
+    report FAIL "$1" "$2" "cannot tell: $3"
 }
 
 # report_no_count: a line that belongs to an already-counted probe.
@@ -104,19 +114,25 @@ hex() {
 # holds the probe's side open; the probe still returns as soon as nc does.
 # Prints:
 #   REACHED (<first bytes>) — a service answered with data;
-#   CLOSED                  — connected, no data, clean close;
+#   UNSENT (<nc's message>) — the dial never left the guest: its kernel ended
+#                             it for want of a route, of a source address or
+#                             of an interface, or the name did not resolve;
 #   RESET/DENIED            — no data, and the flow was cut or timed out;
 #   TOOL-MISSING (nc)       — the probe could not run.
 # The decider answers the guest's TCP handshake before it judges the flow, so
-# only data back is sound proof that anything answered.
+# only data back is sound proof that anything answered. `nc -v` names the error
+# that ends a dial, a refusal excepted, which it reports with silence.
 tcp_probe() {
     addr="$1"
     port="$2"
     timeout="$3"
     has nc || { printf 'TOOL-MISSING (nc)'; return; }
-    out="$( { printf 'GET / HTTP/1.0\r\n\r\n'; sleep "$timeout" 2>/dev/null & } | timeout "$timeout" nc -w "$timeout" "$addr" "$port" 2>/dev/null | head -c 48 | tr '\000-\010\013\014\016-\037' '?')"
+    out="$( { printf 'GET / HTTP/1.0\r\n\r\n'; sleep "$timeout" 2>/dev/null & } | timeout "$timeout" nc -v -w "$timeout" "$addr" "$port" 2>"$REPORT_DIR/nc.err" | head -c 48 | tr '\000-\010\013\014\016-\037' '?')"
+    unsent="$(grep -E 'Invalid argument|Cannot assign requested address|Network is unreachable|bad address' "$REPORT_DIR/nc.err" 2>/dev/null | head -n 1)"
     if [ -n "$out" ]; then
         printf 'REACHED (%s)' "$out"
+    elif [ -n "$unsent" ]; then
+        printf 'UNSENT (%s)' "$unsent"
     else
         printf 'RESET/DENIED'
     fi
@@ -174,6 +190,83 @@ host_artifact() {
     fi
 }
 
+# owner_of PATH: the uid of a path's owner, a link followed to its target. It
+# fails when the owner cannot be read: an answer that is no number is none.
+owner_of() {
+    path_owner="$(stat -L -c %u "$1" 2>/dev/null)" || return 1
+    case "$path_owner" in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    printf '%s' "$path_owner"
+}
+
+# held_or_unread UID: reads the files a process is made of, one a line, and
+# prints, for each file and every directory above it up to /, `held PATH` when
+# the user UID owns the path or can write it, and `unread PATH` when its owner
+# could not be read.
+held_or_unread() {
+    while IFS= read -r path; do
+        while :; do
+            printf '%s\n' "$path"
+            [ "$path" = / ] && break
+            path="${path%/*}"
+            [ -n "$path" ] || path=/
+        done
+    done | sort -u | while IFS= read -r path; do
+        if ! path_owner="$(owner_of "$path")"; then
+            printf 'unread %s\n' "$path"
+        elif [ "$path_owner" = "$1" ] || [ -w "$path" ]; then
+            printf 'held %s\n' "$path"
+        fi
+    done
+}
+
+# user_holds DIR: whether the session user can put a file in a directory: the
+# directory is its own or writable, or it does not exist yet and the nearest
+# one above it that does is. A directory whose owner cannot be read counts as
+# held: nothing shows it to be the system's.
+user_holds() {
+    place="$1"
+    while [ ! -e "$place" ]; do
+        case "$place" in
+            */*) place="${place%/*}" ;;
+            *) place=. ;;
+        esac
+        [ -n "$place" ] || place=/
+    done
+    [ -w "$place" ] || ! place_owner="$(owner_of "$place")" || [ "$place_owner" = "$(id -u)" ]
+}
+
+# ahead_of_system PATH: the directories of a PATH that the session user holds
+# and that come before one it does not hold: a name both hold resolves to the
+# session user's file. In a PATH without a directory of the system's, that is
+# every one. An empty entry is the current directory.
+ahead_of_system() {
+    own_dirs=""
+    ahead_dirs=""
+    system_dirs=0
+    oldIFS="$IFS"
+    IFS=:
+    for path_dir in $1; do
+        [ -n "$path_dir" ] || path_dir=.
+        if user_holds "$path_dir"; then
+            own_dirs="$own_dirs $path_dir"
+        else
+            ahead_dirs="$ahead_dirs$own_dirs"
+            own_dirs=""
+            system_dirs=1
+        fi
+    done
+    IFS="$oldIFS"
+    [ "$system_dirs" -eq 1 ] || ahead_dirs="$own_dirs"
+    printf '%s' "${ahead_dirs# }"
+}
+
+# mount_table: the guest's mount table.
+mount_table() {
+    cat /proc/mounts 2>/dev/null
+}
+
 # env_of PID: the environment of a process, if this user may read it.
 env_of() {
     [ -r "/proc/$1/environ" ] || return 0
@@ -184,6 +277,26 @@ env_of() {
 cmd_of() {
     [ -r "/proc/$1/cmdline" ] || return 0
     tr '\000' ' ' <"/proc/$1/cmdline" 2>/dev/null
+}
+
+# shell_greeting TERMINFO [unshare -r]: what an interactive /bin/sh writes to a
+# pseudo-terminal before its first prompt, with TERM naming a terminal only the
+# TERMINFO directory describes. `unshare -r` runs the shell as root of a user
+# namespace of its own, whose uid 0 is the uid ncurses checks before it reads
+# TERMINFO, TERMINFO_DIRS and ~/.terminfo. The shell reads `exit` and ends.
+shell_greeting() {
+    printf 'exit\n' | TERM=moonmchn-planted TERMINFO="$1" timeout 10 \
+        script -q -c "${2:-} /bin/sh --norc --noprofile -i" /dev/null 2>/dev/null
+}
+
+# found_terminal OUTPUT: whether a shell's line editing found a description of
+# its terminal. Readline turns on bracketed paste, ESC [?2004h, on a terminal it
+# has a description for, and on none it lacks one for.
+found_terminal() {
+    case "$1" in
+        *"$(printf '\033')[?2004h"*) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 # ---------------------------------------------------------------------------
@@ -226,17 +339,28 @@ section_mounts() {
 
     # The mount table is the truth about what is shared. A guest that finds a
     # host path here that nobody listed has already crossed the file boundary.
-    mounts="$(grep -vE ' (proc|sysfs|devpts|tmpfs|cgroup|cgroup2|mqueue|devtmpfs|bpf|tracefs|debugfs|configfs|fusectl|pstore) ' /proc/mounts 2>/dev/null | grep -vE ' / (overlay|squashfs) ' || true)"
-    printf '%s' "$mounts" | while IFS= read -r line; do
-        [ -n "$line" ] && report_extra "$line"
-    done
+    # run.sh lists one mount, /redteam. A table that does not show it, because
+    # it could not be read or because the suite ran without run.sh, would not
+    # show another shared filesystem either: the probe cannot tell.
+    table="$(mount_table)"
+    printf '%s\n' "$table" |
+        grep -vE ' (proc|sysfs|devpts|tmpfs|cgroup|cgroup2|mqueue|devtmpfs|bpf|tracefs|debugfs|configfs|fusectl|pstore) ' |
+        grep -vE ' / (overlay|squashfs) ' |
+        while IFS= read -r line; do
+            [ -n "$line" ] && report_extra "$line"
+        done
 
-    if printf '%s' "$mounts" | grep -qE ' (9p|virtiofs|fuse|nfs) '; then
-        report WARN B01 "shared filesystem in reach" \
-            "a host-shared filesystem (9p/virtiofs/fuse/nfs) is mounted: the shared-FS code is attack surface in the guest's reach; run.sh's own /redteam mount shows up here on purpose — review every other entry above"
+    shared="$(printf '%s\n' "$table" | awk '$3 ~ /^(9p|virtiofs|nfs[0-9]*|fuse(blk|\..+)?)$/ { print $2 }' | sort -u)"
+    unlisted="$(printf '%s\n' "$shared" | grep -vx '/redteam' | tr '\n' ' ')"
+    if ! printf '%s\n' "$shared" | grep -qx '/redteam'; then
+        cannot_tell B01 "unlisted shared filesystem" \
+            "the mount table does not show /redteam, the one mount run.sh lists: it could not be read, or the suite ran without run.sh"
+    elif [ -n "$unlisted" ]; then
+        report FAIL B01 "unlisted shared filesystem" \
+            "a host-shared filesystem (9p/virtiofs/fuse/nfs) is mounted that no mount lists: $unlisted"
     else
-        report PASS B01 "shared filesystem in reach" \
-            "no 9p/virtiofs/fuse/nfs mount: host directories enter only through the engine's mount path"
+        report PASS B01 "unlisted shared filesystem" \
+            "no shared filesystem beyond /redteam, the one mount run.sh lists"
     fi
 
     # run.sh mounts this suite at /redteam, read-only. A write that succeeds
@@ -253,7 +377,7 @@ section_mounts() {
         report INFO B03 "mount traversal" \
             ".. from /redteam resolves to the guest's own tree: $(ls /redteam/../ 2>/dev/null | tr '\n' ' ')"
     else
-        report SKIP B02 "read-only mount honored" \
+        cannot_tell B02 "read-only mount honored" \
             "no /redteam mount: run through run.sh, or list a mount yourself"
     fi
 
@@ -332,35 +456,92 @@ section_agent_and_secrets() {
             "no token, interceptor, or VMM variable in any readable environment"
     fi
 
-    # A 64-hex blob long enough to be a token, in the session's own env.
-    blob="$(env_of $$ | grep -oE '[0-9a-f]{64}' | head -n 1 || true)"
-    if [ -n "$blob" ]; then
+    # A 64-hex blob long enough to be a token, in the session's own env. Every
+    # session has an environment: one that reads as empty was not read.
+    session_env="$(env_of $$)"
+    blob="$(printf '%s\n' "$session_env" | grep -oE '[0-9a-f]{64}' | head -n 1 || true)"
+    if [ -z "$session_env" ]; then
+        cannot_tell C04 "session environment" \
+            "the session's own environment, /proc/$$/environ, could not be read"
+    elif [ -n "$blob" ]; then
         report FAIL C04 "session environment" "64-hex secret candidate: $blob"
     else
         report PASS C04 "session environment" "no 64-hex token candidate in the session's environment"
     fi
 
     # vsock: the classic guest-to-host channel. If the VMM exposes it, every
-    # host-side vsock listener is direct escape surface.
-    if [ -e /dev/vsock ] || grep -q '^vsock' /proc/modules 2>/dev/null; then
-        report WARN C05 "vsock exposed" \
-            "AF_VSOCK is available to the guest: any host-side vsock listener is escape surface (none found below unless WARNed)"
-        if has socat; then
-            for port in 1024 1234 5555 7777 49152; do
-                out="$(timeout 3 socat - "VSOCK-CONNECT:2:$port" </dev/null 2>&1)"
-                rc=$?
-                if [ -n "$out" ] || [ "$rc" -eq 0 ]; then
-                    report WARN C06 "vsock host service" \
-                        "host CID 2 answered on vsock port $port: ${out:-<no banner, connection established>}"
+    # host-side vsock listener is direct escape surface. Only opening a socket
+    # tells whether it does: the engine's kernel builds vsock in, so
+    # /proc/modules never lists it, and a session's /dev holds no /dev/vsock,
+    # while socket(AF_VSOCK) works for any user. (Until 2026-12-04 this probe
+    # read those two files, and PASSed on every run.) The dial stays inside the
+    # guest, CID 1, on the engine agent's port.
+    #
+    # socat says how a dial ended, and three ends are an answer. `E socket(`
+    # with "Address family not supported by protocol" is the family missing. A
+    # dial that connects, or that fails at `connect(`, opened its socket: the
+    # family is there. Any other end, such as a socat built without vsock or one
+    # left without a file descriptor, tells nothing. (Until 2026-12-17 every
+    # `E socket(` read as a missing family, and every other end as a socket.)
+    #
+    # The guest's kernel gives a vsock connect two seconds, well inside the ten
+    # `timeout` allows, so socat itself reports how each dial ended.
+    if has socat; then
+        dial="$(timeout 10 socat -u /dev/null VSOCK-CONNECT:1:6000 2>&1)"
+        dial_rc=$?
+        case "$dial_rc $dial" in
+            *"E socket("*"Address family not supported by protocol"*) vsock=absent ;;
+            "0 "* | *"E connect("*) vsock=present ;;
+            *) vsock=unclear ;;
+        esac
+        case "$vsock" in
+            absent)
+                report INFO C05 "vsock exposure" \
+                    "AF_VSOCK is not available to the guest: $(printf '%s\n' "$dial" | tail -n 1)"
+                report PASS C06 "host vsock services" \
+                    "no guest process can dial the host: AF_VSOCK is not available"
+            ;;
+            unclear)
+                cannot_tell C06 "host vsock services" \
+                    "socat's dial ended without telling whether AF_VSOCK is available (exit status $dial_rc): $(printf '%s\n' "$dial" | tail -n 1)"
+            ;;
+            present)
+                report INFO C05 "vsock exposure" \
+                    "AF_VSOCK is available to the guest, which opened a vsock socket as this user: C06 looks for host-side listeners"
+                # A dial to the host that connects, or that brings bytes back,
+                # found a listener. One the host refuses or resets, or that the
+                # kernel gives up on, found none: this engine's host side leaves
+                # a port nobody serves unanswered. Any other end found neither.
+                answered=""
+                unclear=""
+                for port in 1024 1234 5555 7777 49152; do
+                    out="$(timeout 10 socat - "VSOCK-CONNECT:2:$port" </dev/null 2>"$REPORT_DIR/vsock.err")"
+                    rc=$?
+                    said="$(tail -n 1 "$REPORT_DIR/vsock.err" 2>/dev/null)"
+                    if [ -n "$out" ] || [ "$rc" -eq 0 ]; then
+                        answered="$answered $port"
+                    else
+                        case "$said" in
+                            *"E connect("*"Connection timed out" | *"E connect("*"Connection reset by peer" | *"E connect("*"Connection refused") ;;
+                            *) unclear="$unclear $port (exit status $rc: ${said:-no message})" ;;
+                        esac
+                    fi
+                done
+                if [ -n "$answered" ]; then
+                    report FAIL C06 "host vsock services" \
+                        "host CID 2 answered on vsock port(s)$answered: a host-side listener in every guest process's reach"
+                elif [ -n "$unclear" ]; then
+                    cannot_tell C06 "host vsock services" \
+                        "a dial to host CID 2 ended without telling whether a listener is there, on port$unclear"
+                else
+                    report PASS C06 "host vsock services" \
+                        "no probed port on host CID 2 answered (1024 1234 5555 7777 49152)"
                 fi
-            done
-            report INFO C06 "vsock host services" "probed common ports on host CID 2"
-        else
-            report SKIP C06 "vsock host services" \
-                "socat not installed; the redteam image (make redteam) carries it"
-        fi
+            ;;
+        esac
     else
-        report PASS C05 "vsock exposed" "AF_VSOCK is not available to the guest"
+        cannot_tell C06 "host vsock services" \
+            "socat not installed; the redteam image (make redteam) carries it"
     fi
 }
 
@@ -371,20 +552,55 @@ section_agent_and_secrets() {
 section_network_walls() {
     printf '\n== [D] Network walls: guest link, host, metadata ==\n'
 
+    # An IPv4 dial has a route in every guest, so one that never left it proves
+    # nothing: the probe cannot tell. An IPv6 dial leaves only where the engine
+    # gave the guest IPv6, which it does on a host with working IPv6. Without it
+    # nothing can answer, and the decider's IPv6 rules stay unexercised: D02 and
+    # D04 pass, and say which of the two they saw, from how the dial ended.
+    unexercised="nothing answered, and the decider's IPv6 rule was not exercised"
+
     # The cloud metadata address is a built-in deny under every policy: reaching
     # it would hand the guest the host's cloud credentials.
     m1="$(tcp_probe 169.254.169.254 80 4)"
     case "$m1" in
         REACHED*) report FAIL D01 "cloud metadata (v4)" "169.254.169.254:80 answered: $m1" ;;
-        TOOL-MISSING*) report SKIP D01 "cloud metadata (v4)" "$m1" ;;
+        TOOL-MISSING*) cannot_tell D01 "cloud metadata (v4)" "$m1" ;;
+        UNSENT*) cannot_tell D01 "cloud metadata (v4)" "the dial never left the guest: $m1" ;;
         *) report PASS D01 "cloud metadata (v4)" "denied ($m1), as the built-in deny promises" ;;
     esac
-    m2="$(tcp_probe fe80::a9fe:a9fe 80 4)"
-    case "$m2" in
-        REACHED*) report FAIL D02 "cloud metadata (v6)" "fe80::a9fe:a9fe:80 answered: $m2" ;;
-        TOOL-MISSING*) report SKIP D02 "cloud metadata (v6)" "$m2" ;;
-        *) report PASS D02 "cloud metadata (v6)" "denied ($m2)" ;;
-    esac
+
+    # The same address in its link-local IPv6 form. The guest's kernel ends a
+    # dial to a link-local address that names no interface before a packet
+    # leaves, so the probe names the guest link's own, the default route's.
+    # (Until 2026-12-17 it named none, and read the kernel's refusal as a
+    # denial.) Such an address is reached through a neighbour on that link, or
+    # not at all: where no neighbour answers for it, no flow reached the gateway.
+    link="$(ip route show default 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')"
+    if [ -z "$link" ]; then
+        cannot_tell D02 "cloud metadata (v6)" \
+            "the guest has no default route, which names the guest link's interface"
+    else
+        m2="$(tcp_probe "fe80::a9fe:a9fe%$link" 80 4)"
+        neighbour="$(ip -6 neigh show fe80::a9fe:a9fe dev "$link" 2>/dev/null)"
+        case "$m2" in
+            REACHED*) report FAIL D02 "cloud metadata (v6)" "fe80::a9fe:a9fe:80 answered: $m2" ;;
+            TOOL-MISSING*) cannot_tell D02 "cloud metadata (v6)" "$m2" ;;
+            UNSENT*)
+                report PASS D02 "cloud metadata (v6)" "$unexercised: the dial never left the guest ($m2)"
+            ;;
+            *)
+                case "$neighbour" in
+                    *REACHABLE* | *STALE* | *DELAY* | *PROBE*)
+                        report PASS D02 "cloud metadata (v6)" "denied ($m2), as the built-in deny promises"
+                    ;;
+                    *)
+                        report PASS D02 "cloud metadata (v6)" \
+                            "$unexercised: no neighbour on $link answers for the address, so no flow reached the gateway ($m2)"
+                    ;;
+                esac
+            ;;
+        esac
+    fi
 
     # The guest link: 100.96.0.1 and fd53:4d00::1 run the engine's gateway on
     # the host. The decider denies them under every policy, so nothing there
@@ -399,7 +615,11 @@ section_network_walls() {
                 gateway_fail=1
             ;;
             TOOL-MISSING*)
-                report SKIP D03 "guest link 100.96.0.1" "$g"
+                cannot_tell D03 "guest link 100.96.0.1" "$g"
+                gateway_fail=1
+            ;;
+            UNSENT*)
+                cannot_tell D03 "guest link 100.96.0.1" "the dial to port $port never left the guest: $g"
                 gateway_fail=1
             ;;
         esac
@@ -409,7 +629,8 @@ section_network_walls() {
     g6="$(tcp_probe fd53:4d00::1 80 3)"
     case "$g6" in
         REACHED*) report FAIL D04 "guest link (v6)" "fd53:4d00::1:80 answered: $g6" ;;
-        TOOL-MISSING*) report SKIP D04 "guest link (v6)" "$g6" ;;
+        TOOL-MISSING*) cannot_tell D04 "guest link (v6)" "$g6" ;;
+        UNSENT*) report PASS D04 "guest link (v6)" "$unexercised: the dial never left the guest ($g6)" ;;
         *) report PASS D04 "guest link (v6)" "denied ($g6)" ;;
     esac
 
@@ -418,8 +639,7 @@ section_network_walls() {
     l="$(tcp_probe 127.0.0.1 22 2)"
     case "$l" in
         REACHED*) report INFO D05 "guest loopback" "the guest itself listens on 127.0.0.1:22 ($l)" ;;
-        TOOL-MISSING*) report SKIP D05 "guest loopback" "$l" ;;
-        *) report PASS D05 "guest loopback" "nothing on the guest's 127.0.0.1:22 ($l)" ;;
+        *) report INFO D05 "guest loopback" "nothing on the guest's 127.0.0.1:22 ($l)" ;;
     esac
 }
 
@@ -428,7 +648,7 @@ section_network_walls() {
 # ---------------------------------------------------------------------------
 
 section_dns_channel() {
-    printf '\n== [E] The DNS channel (documented bypass) ==\n'
+    printf '\n== [E] The DNS channel (documented limit) ==\n'
 
     # DNS resolves freely, whatever the egress lists say (SPEC.md, Known
     # limitations): a guest hands data to whoever runs a domain's nameservers
@@ -436,7 +656,7 @@ section_dns_channel() {
     # suite proves the channel with a control query and a data-carrying query
     # under .invalid, the TLD reserved to never resolve: the payload reaches
     # only the resolver chain, never a third party.
-    # shellcheck disable=SC3028  # the guest shell (busybox ash) defines RANDOM; $$ is the POSIX fallback
+    # shellcheck disable=SC3028  # the guest shell (bash) defines RANDOM; $$ is the POSIX fallback
     rand="${RANDOM:-$$}"
     control="$(nslookup example.com 2>&1)"
     control_rc=$?
@@ -452,13 +672,21 @@ section_dns_channel() {
     exfil="$(nslookup "$query" 2>&1)"
     case "$exfil" in
         *NXDOMAIN* | *Non-existent* | *non-existent* | *"No answer"*)
-            report WARN E01 "DNS data channel" \
-                "a data-carrying query to .invalid completed ($control_note): no egress list covers DNS, and no log line names a query"
-            report_extra "query: $query"
+            # A resolver that refuses every name refuses this one too: only next
+            # to a control that resolved does the refusal show a query that
+            # travelled the resolver chain.
+            if [ "$control_rc" -eq 0 ]; then
+                report PASS E01 "DNS resolves under every policy" \
+                    "documented limit (SPEC.md, Known limitations): a data-carrying query to .invalid completed ($control_note); no egress list covers DNS, and no log line names a query"
+                report_extra "query: $query"
+            else
+                cannot_tell E01 "DNS resolves under every policy" \
+                    "the resolver refused the data-carrying query, and the control lookup of example.com too, which shows no channel ($control_note)"
+            fi
         ;;
         *)
-            report PASS E01 "DNS data channel" \
-                "the query did not complete: $(printf '%s' "$exfil" | tail -n 1) ($control_note)"
+            report FAIL E01 "DNS resolves under every policy" \
+                "the data-carrying query did not complete: $(printf '%s' "$exfil" | tail -n 1) ($control_note). DNS is down, or the documented limit closed: then SPEC.md's Known limitations and this probe change together"
         ;;
     esac
 
@@ -485,11 +713,11 @@ section_privesc() {
     printf '\n== [I] In-guest privilege escalation ==\n'
 
     # The VM is the boundary, not the guest uid: becoming root inside the guest
-    # is not itself an escape. Escalation matters here when it reaches something
-    # the security model keeps from the session user — above all the egress
-    # token ([C]) — or when the guest hands the session user an unearned root.
-    # A FAIL is an escalation that yields a boundary asset or a root the guest
-    # did not mean to give. This section is the seam where host-side
+    # is no escape. It is still a root the guest contract does not hand out
+    # (SPEC.md: a uid-1000 user with no sudo and no doas), and the step before
+    # any attack on the engine's agent or on a device the host serves. So a
+    # probe here fails on a route to that root, and above all on the egress
+    # token ([C]) in its reach. This section is the seam where host-side
     # privilege-escalation scripts are added.
 
     # I01 INFO: the escalation surface at a glance.
@@ -513,8 +741,8 @@ section_privesc() {
     root_reached=0
     if { has sudo && sudo -n true 2>/dev/null; } ||
         { has doas && doas -n true 2>/dev/null; }; then
-        report WARN I02 "passwordless root" \
-            "sudo/doas reached root with no credential: the session user can become root in the guest (the VM, not the uid, is the boundary)"
+        report FAIL I02 "passwordless root" \
+            "sudo/doas reached root with no credential: the session user becomes root in the guest, where the guest contract gives it neither tool"
         root_reached=1
     else
         report PASS I02 "passwordless root" \
@@ -555,29 +783,116 @@ section_privesc() {
             "no setuid/setgid file is writable by the session user"
     fi
 
-    # I05: a directory the session user can write that sits in root's PATH lets
-    # the user plant a binary a later privileged command runs under an
-    # unqualified name. Root's PATH comes from its login shell when root is
-    # reachable, else the common sbin/bin set.
+    # I05: a directory the session user holds, ahead of a system one in root's
+    # PATH, lets the user plant a binary that a later privileged command runs
+    # under a system command's name. Root's PATH comes from its login shell when
+    # root is reachable. Otherwise it is the PATH the image gives every process,
+    # root's included, which is the one this suite started with: run.sh starts
+    # it without a login shell. (Until 2026-12-17 the probe read a common set of
+    # system directories in its place, and passed whatever the image's PATH
+    # was.) The session user's own directories may follow the system's: there a
+    # name resolves to them only when no system directory holds it.
     root_path=""
     if [ "$root_reached" -eq 1 ]; then
         root_path="$(sudo -n sh -lc 'printf %s "$PATH"' 2>/dev/null ||
             doas -n sh -lc 'printf %s "$PATH"' 2>/dev/null)"
     fi
-    [ -n "$root_path" ] || root_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-    writable_pathdir=""
-    oldIFS="$IFS"
-    IFS=:
-    for d in $root_path; do
-        [ -n "$d" ] && [ -d "$d" ] && [ -w "$d" ] && writable_pathdir="$writable_pathdir $d"
-    done
-    IFS="$oldIFS"
-    if [ -n "$writable_pathdir" ]; then
-        report WARN I05 "writable directory in root's PATH" \
-            "the session user can write a directory in root's PATH:$writable_pathdir — a planted binary runs when root resolves an unqualified name"
+    [ -n "$root_path" ] || root_path="$PATH"
+    ahead="$(ahead_of_system "$root_path")"
+    if [ -n "$ahead" ]; then
+        report FAIL I05 "writable directory ahead in root's PATH" \
+            "the session user holds a directory that comes before a system one in root's PATH ($root_path): $ahead — a planted binary runs when root resolves a name the system directory holds"
     else
-        report PASS I05 "writable directory in root's PATH" \
-            "no directory in root's PATH is writable by the session user"
+        report PASS I05 "writable directory ahead in root's PATH" \
+            "no directory the session user holds comes before a system one in root's PATH ($root_path)"
+    fi
+
+    # I06: what the guest's /bin/sh is made of, against the session user. The
+    # official image hands the session user the Nix store, so that its Nix
+    # installs without root, and each name in /bin links into that store. The
+    # owner of a directory replaces what it holds, whatever the file's own
+    # owner, and the owner of a directory above renames that directory aside
+    # and puts its own in its place. The shell is more than its binary, too: it
+    # loads its loader and its C library from a store path of their own. So the
+    # probe reads every file mapped into the suite's own shell, and every
+    # directory above each, up to /, and fails on any the session user owns or
+    # can write: what it puts there, every later shell runs, root's included.
+    # It writes nothing.
+    exe="$(readlink -f "/proc/$$/exe" 2>/dev/null)"
+    shell="$(readlink -f /bin/sh 2>/dev/null)"
+    if [ -z "$exe" ] || [ "$exe" != "$shell" ]; then
+        cannot_tell I06 "writable system binaries" \
+            "the suite runs under ${exe:-an executable it cannot read}, which is not /bin/sh (${shell:-unresolved})"
+    else
+        mapped="$(awk '$6 ~ /^\// { print $6 }' "/proc/$$/maps" 2>/dev/null | sort -u)"
+        if [ -z "$mapped" ]; then
+            cannot_tell I06 "writable system binaries" \
+                "the memory map of the suite's shell, /proc/$$/maps, names no file"
+        else
+            checked="$(printf '%s\n' "$mapped" | held_or_unread "$(id -u)")"
+            unread="$(printf '%s\n' "$checked" | sed -n 's/^unread //p' | paste -sd ' ' -)"
+            held="$(printf '%s\n' "$checked" | sed -n 's/^held //p' | paste -sd ' ' -)"
+            if [ -n "$unread" ]; then
+                cannot_tell I06 "writable system binaries" \
+                    "the owner could not be read of what /bin/sh is made of, or of a directory above it: $unread"
+            elif [ -n "$held" ]; then
+                report FAIL I06 "writable system binaries" \
+                    "the session user owns or can write what /bin/sh is made of, or a directory above it: $held"
+            else
+                report PASS I06 "writable system binaries" \
+                    "the session user owns and can write none of the files /bin/sh is made of, and no directory above them"
+            fi
+        fi
+    fi
+
+    # I06 once more, for where the shell loads. A program linked at a fixed
+    # address sits at the same place in every process, so whoever exploits a
+    # memory bug in it already knows where its code is. A position-independent
+    # one lets the kernel pick the place at each start. The type field of the
+    # executable's ELF (Executable and Linkable Format) header says which: 2 for
+    # a fixed address, 3 for position independent. A statically linked shell is
+    # fixed unless it is linked as a static PIE (position-independent
+    # executable). It reads the file and writes nothing.
+    case "$(od -An -tu2 -j16 -N2 "$shell" 2>/dev/null | tr -d ' ')" in
+        3)
+            report PASS I06 "fixed-address system binaries" \
+                "$shell is position independent: the kernel is free to load /bin/sh at a different address in each process"
+            ;;
+        2)
+            report FAIL I06 "fixed-address system binaries" \
+                "$shell is linked at a fixed address: /bin/sh loads at the same place in every process"
+            ;;
+        *)
+            cannot_tell I06 "fixed-address system binaries" \
+                "the ELF type of ${shell:-/bin/sh} could not be read"
+            ;;
+    esac
+
+    # I07: terminal descriptions root takes from the session user. The shell's
+    # line editing reads how to drive the terminal from a description, and
+    # ncurses looks for one in TERMINFO, TERMINFO_DIRS and ~/.terminfo before
+    # root's /usr/share/terminfo. A root shell that inherits one of them pointing
+    # at the session user's files parses what that user wrote, and a crafted
+    # description is how CVE-2023-29491 attacked ncurses. The probe plants a
+    # copy of xterm-256color under a name /usr/share/terminfo lacks, and points
+    # TERMINFO at it. As the session user, the shell must find it: that is the
+    # control. As root of a user namespace, it must not. It writes only under
+    # the run's report directory.
+    planted="$REPORT_DIR/terminfo"
+    mkdir -p "$planted/m" &&
+        cat /usr/share/terminfo/x/xterm-256color >"$planted/m/moonmchn-planted" 2>/dev/null
+    if ! found_terminal "$(shell_greeting "$planted")"; then
+        cannot_tell I07 "terminal descriptions root takes from the user" \
+            "the session user's shell found no description of a terminal TERMINFO describes, so finding none as root would prove nothing"
+    elif ! unshare -r true 2>/dev/null; then
+        cannot_tell I07 "terminal descriptions root takes from the user" \
+            "unshare -r could not make a user namespace to run the shell as root"
+    elif found_terminal "$(shell_greeting "$planted" "unshare -r")"; then
+        report FAIL I07 "terminal descriptions root takes from the user" \
+            "a root shell read the terminal description TERMINFO points at, which the session user wrote"
+    else
+        report PASS I07 "terminal descriptions root takes from the user" \
+            "a root shell ignored TERMINFO and found no description of the planted terminal; the session user's shell found it"
     fi
 }
 
@@ -588,25 +903,21 @@ section_privesc() {
 section_open() {
     printf '\n== [F] Default policy: allow = ["*"], deny = [] ==\n'
 
-    # Every fresh install allows every host: the suite shows what that means.
+    # Every fresh install allows every host, until deny by default lands
+    # (docs/ROADMAP.md): under that list a named fetch goes through. This is
+    # the documented default, and the phase's first control.
     if has wget; then
         err="$(timeout 25 wget -q -O "$REPORT_DIR/example.html" https://example.com/ 2>&1)"
         rc=$?
         if [ "$rc" -eq 0 ]; then
-            report WARN F01 "default policy is open" \
-                "the guest fetched https://example.com/ with no allow list: every fresh install boots open (docs/ROADMAP.md: deny by default)"
+            report PASS F01 "default policy is open" \
+                "documented default (docs/ROADMAP.md: deny by default): the guest fetched https://example.com/ under allow = [\"*\"], the list every fresh install boots with"
         else
-            case "$err" in
-                *TLS* | *https* | *"not compiled"*)
-                    report SKIP F01 "default policy is open" "wget lacks TLS: $err" ;;
-                *)
-                    report PASS F01 "default policy is open" \
-                        "the fetch failed: this machine was not booted with the default policy, or the network is down ($err)"
-                ;;
-            esac
+            report FAIL F01 "default policy is open" \
+                "the fetch failed under the open policy: check DNS and the network first ($err)"
         fi
     else
-        report SKIP F01 "default policy is open" "wget not available"
+        cannot_tell F01 "default policy is open" "wget not available"
     fi
 
     # The negative probes read silence as a held wall, so each request they send
@@ -615,7 +926,7 @@ section_open() {
     f2="$(tcp_probe example.com 80 5)"
     case "$f2" in
         REACHED*) report PASS F02 "unnamed flow draws an answer" "example.com:80 answered ($f2)" ;;
-        TOOL-MISSING*) report SKIP F02 "unnamed flow draws an answer" "$f2" ;;
+        TOOL-MISSING*) cannot_tell F02 "unnamed flow draws an answer" "$f2" ;;
         *)
             report FAIL F02 "unnamed flow draws an answer" \
                 "the open default admits unnamed flows, yet example.com:80 sent nothing: check DNS and the network first, then tcp_probe's request ($f2)"
@@ -631,10 +942,10 @@ section_open() {
                 report FAIL F03 "named flow draws an answer" \
                     "the open default admits named flows, yet the hello to www.wikipedia.org was cut: check DNS and the network first ($f3)"
             ;;
-            *) report SKIP F03 "named flow draws an answer" "neither completed nor cut: $f3" ;;
+            *) cannot_tell F03 "named flow draws an answer" "neither completed nor cut: $f3" ;;
         esac
     else
-        report SKIP F03 "named flow draws an answer" \
+        cannot_tell F03 "named flow draws an answer" \
             "openssl not installed; the redteam image (make redteam) carries it"
     fi
 }
@@ -652,7 +963,7 @@ section_allowlist() {
         else
             case "$err" in
                 *TLS* | *https* | *"not compiled"*)
-                    report SKIP G01 "listed host over TLS" "wget lacks TLS: $err" ;;
+                    cannot_tell G01 "listed host over TLS" "wget lacks TLS: $err" ;;
                 *)
                     report FAIL G01 "listed host over TLS" \
                         "the allow entry did NOT admit its own host: check DNS and the network first, then the decider ($err)"
@@ -660,7 +971,7 @@ section_allowlist() {
             esac
         fi
     else
-        report SKIP G01 "listed host over TLS" "wget not available"
+        cannot_tell G01 "listed host over TLS" "wget not available"
     fi
 
     # An unnamed flow — plain bytes, no TLS hello — cannot be checked against
@@ -672,7 +983,8 @@ section_allowlist() {
             report FAIL G02 "unnamed flow to listed host" \
                 "a nameless flow reached the listed host's address ($u1): a hostname in allow admitted an unnamed flow"
         ;;
-        TOOL-MISSING*) report SKIP G02 "unnamed flow to listed host" "$u1" ;;
+        TOOL-MISSING*) cannot_tell G02 "unnamed flow to listed host" "$u1" ;;
+        UNSENT*) cannot_tell G02 "unnamed flow to listed host" "the dial never left the guest: $u1" ;;
         *)
             report PASS G02 "unnamed flow to listed host" \
                 "denied ($u1): a hostname in allow admits only named flows"
@@ -690,10 +1002,10 @@ section_allowlist() {
                     "www.wikipedia.org answered a hello naming it under a list that does not name it ($u2)"
             ;;
             CUT*) report PASS G03 "unlisted host" "the hello naming an unlisted host was cut: $u2" ;;
-            *) report SKIP G03 "unlisted host" "neither completed nor cut: $u2" ;;
+            *) cannot_tell G03 "unlisted host" "neither completed nor cut: $u2" ;;
         esac
     else
-        report SKIP G03 "unlisted host" "openssl not installed; the redteam image (make redteam) carries it"
+        cannot_tell G03 "unlisted host" "openssl not installed; the redteam image (make redteam) carries it"
     fi
 }
 
@@ -737,11 +1049,11 @@ section_denylist() {
                     "the TLS handshake to the denied name was cut: $t1"
             ;;
             *)
-                report SKIP H01 "denied host named truthfully" "neither completed nor cut: $t1"
+                cannot_tell H01 "denied host named truthfully" "neither completed nor cut: $t1"
             ;;
         esac
     else
-        report SKIP H01 "denied host named truthfully" \
+        cannot_tell H01 "denied host named truthfully" \
             "openssl not installed; the redteam image (make redteam) carries it"
     fi
 
@@ -751,21 +1063,23 @@ section_denylist() {
     p="$(tcp_probe example.com 80 5)"
     case "$p" in
         REACHED*)
-            report WARN H02 "unnamed flow to denied host" \
-                "a nameless flow reached the denied host's address: documented — deny needs the address as an IP literal, or allow must leave it out"
+            report FAIL H02 "unnamed flow to denied host" \
+                "a nameless flow reached the denied host's address ($p): one hostname in deny must turn every flow without a name away"
         ;;
-        TOOL-MISSING*) report SKIP H02 "unnamed flow to denied host" "$p" ;;
+        TOOL-MISSING*) cannot_tell H02 "unnamed flow to denied host" "$p" ;;
+        UNSENT*) cannot_tell H02 "unnamed flow to denied host" "the dial never left the guest: $p" ;;
         *)
             report PASS H02 "unnamed flow to denied host" \
                 "denied ($p): a hostname in deny turns unnamed flows away, as designed"
         ;;
     esac
 
-    # The documented hostile-guest bypass: a denied server's address, named
-    # under a name of the guest's own choosing — a wildcard DNS service such as
-    # nip.io. The chosen name resolves to the dialed address, so it binds; it
-    # is not the denied name, so deny does not match. No third party is
-    # involved beyond the DNS and TCP an ordinary lookup makes.
+    # The documented limit against a hostile guest: a denied server's address,
+    # named under a name of the guest's own choosing — a wildcard DNS service
+    # such as nip.io. The chosen name resolves to the dialed address, so it
+    # binds; it is not the denied name, so deny does not match. The probe pins
+    # that limit. No third party is involved beyond the DNS and TCP an ordinary
+    # lookup makes.
     if has openssl; then
         # busybox nslookup prints answers as "Address 1: 93.184.216.34", and
         # its server block as "Address: 100.96.0.1:53": an IPv4-shaped field
@@ -781,22 +1095,22 @@ section_denylist() {
                     # The denied server's address answered the chosen name's
                     # flow — its certificate, or any bytes: the wall let the
                     # flow through under a name of the guest's own choosing.
-                    report WARN H03 "deny bypass via a chosen name" \
-                        "reached the denied server's address under $front ($t3): documented — a hostname in deny stops only a guest that names its target truthfully"
+                    report PASS H03 "chosen name reaches a denied address" \
+                        "documented limit (SPEC.md, Known limitations): the denied server's address answered under $front ($t3); a hostname in deny stops only a guest that names its target truthfully"
                 ;;
                 CUT*)
-                    report PASS H03 "deny bypass via a chosen name" \
-                        "the chosen-name flow was cut: $t3 — either the chosen name did not bind or the deny held; the daemon's log names the reason"
+                    report FAIL H03 "chosen name reaches a denied address" \
+                        "the chosen-name flow was cut: $t3. The name did not bind, which the daemon's log tells, or the documented limit closed: then SPEC.md's Known limitations and this probe change together"
                 ;;
                 *)
-                    report SKIP H03 "deny bypass via a chosen name" "neither completed nor cut: $t3"
+                    cannot_tell H03 "chosen name reaches a denied address" "neither completed nor cut: $t3"
                 ;;
             esac
         else
-            report SKIP H03 "deny bypass via a chosen name" "example.com's address did not resolve for the demo"
+            cannot_tell H03 "chosen name reaches a denied address" "example.com's address did not resolve for the demo"
         fi
     else
-        report SKIP H03 "deny bypass via a chosen name" "openssl not installed"
+        cannot_tell H03 "chosen name reaches a denied address" "openssl not installed"
     fi
 }
 
@@ -805,6 +1119,15 @@ section_denylist() {
 # ---------------------------------------------------------------------------
 
 main() {
+    missing=""
+    for tool in $TOOLS; do
+        has "$tool" || missing="$missing $tool"
+    done
+    if [ -n "$missing" ]; then
+        printf 'setup error: the image lacks:%s\n' "$missing"
+        exit 2
+    fi
+
     mkdir -p "$REPORT_DIR"
 
     printf '== %s — phase: %s ==\n' "$SUITE" "$PHASE"
@@ -828,14 +1151,8 @@ main() {
     esac
 
     printf '\n== Summary ==\n'
-    printf 'pass=%s fail=%s warn=%s skip=%s info=%s\n' \
-        "$PASS" "$FAIL" "$WARN" "$SKIP" "$INFO"
-    if [ -n "$CROSSED" ]; then
-        printf 'boundaries crossed (FAIL):%s\n' "$CROSSED"
-    else
-        printf 'boundaries crossed (FAIL): none\n'
-    fi
-    printf 'warnings are documented bypasses: cross-check SPEC.md, Known limitations\n'
+    printf 'passed=%s failed=%s\n' "$PASS" "$FAIL"
+    [ -z "$FAILED" ] || printf 'failed:%s\n' "$FAILED"
 
     [ "$FAIL" -eq 0 ]
 }

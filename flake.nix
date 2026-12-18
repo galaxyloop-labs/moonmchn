@@ -139,6 +139,7 @@
             pkgs.cargo-flamegraph
             pkgs.cargo-fuzz # `make fuzz`, with libFuzzer built by the shell's C++ compiler
             pkgs.git-cliff # Changelog generator
+            pkgs.jq # `make image-metadata` reads an image archive's JSON
 
             # GitHub Actions: actionlint runs shellcheck on every `run:` block.
             pkgs.actionlint
