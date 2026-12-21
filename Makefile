@@ -112,6 +112,10 @@ redteam: ## Build the redteam image and run the guest-side suite on live machine
 # tarball: manifest.json names the config file, which holds the image's metadata (Env, User,
 # WorkingDir, Labels, history, the layers' diff ids). tar finds the compression itself. IMAGE
 # defaults to the archive `make image-build` writes.
+#
+# The config's name is the archive's own word, and an archive may be anyone's. `--` ends tar's
+# options before it: without that, tar reads a name that starts with `-` as an option, and
+# `--use-compress-program=` runs the program it names.
 IMAGE ?= $(IMAGE_ARCHIVE)
 .PHONY: image-metadata
 image-metadata: ## Print an image archive's manifest and config as one JSON (IMAGE=./default.tar.gz)
@@ -120,7 +124,7 @@ image-metadata: ## Print an image archive's manifest and config as one JSON (IMA
 		exit 1; \
 	fi
 	@manifest=$$(tar -xOf '$(IMAGE)' manifest.json) && \
-	config=$$(tar -xOf '$(IMAGE)' "$$(printf '%s' "$$manifest" | $(JQ) -r '.[0].Config')") && \
+	config=$$(tar -xOf '$(IMAGE)' -- "$$(printf '%s' "$$manifest" | $(JQ) -r '.[0].Config')") && \
 	$(JQ) -n --argjson manifest "$$manifest" --argjson config "$$config" \
 		'{manifest: $$manifest, config: $$config}'
 
