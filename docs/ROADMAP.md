@@ -7,14 +7,14 @@ Read [CHANGELOG.md](../CHANGELOG.md) for what was already built.
 In the order we plan to build them.
 
 - **Mounts:** mount host directories into the VM (read-write or read-only).
-- **Sandbox:** the VM process confined by the host kernel, with Seatbelt on macOS and Landlock on Linux.
 - **Environment variables:** per machine.
-- **Egress firewall:** every outbound connection and DNS query checked against your rules.
-- **Port management:** expose ports from the guest to the host.
-- **Permissions:** approve what a machine asks for when it first needs it: once, for that machine, or always.
-- **Reproducible machines:** the same spec boots the same machine.
-- **Packs:** prebuilt OCI layers on top of the default VM for supportring common setups: programming languages, an agent harnesses, AI assistants.
 - **Package management:** with Nix.
+- **Reproducible machines:** the same spec boots the same machine.
+- **Port management:** expose ports from the guest to the host.
+- **Sandbox:** the VM process confined by the host kernel, with Seatbelt on macOS and Landlock on Linux.
+- **Egress firewall:** every outbound connection and DNS query checked against your rules.
+- **Permissions:** approve what a machine asks for when it first needs it: once, for that machine, or always.
+- **Packs:** prebuilt OCI layers on top of the default VM for supportring common setups: programming languages, an agent harnesses, AI assistants.
 - **Project management:** team-reproducible machines to share the same development setup.
 - **Secret management:** API keys and tokens for machines outside the reach of the agent.
 - **Resource limits:** memory, CPU, GPU and more, per machine.
@@ -44,7 +44,6 @@ flowchart RL
   management["Resource<br/>management"]
   resize["Live resize"]
   sandbox["Sandbox"]
-  env["Environment<br/>variables"]
   egress["Egress<br/>firewall"]
   permissions["Permissions"]
   secrets["Secret<br/>management"]
@@ -53,11 +52,12 @@ flowchart RL
   services["Services"]
   volumes["Volumes"]
   packs["Packs"]
+  packages["Package<br/>management"]
   reproducible["Reproducible<br/>machines"]
   project["Project<br/>management"]
   mounts["Mounts"]
-  packages["Package<br/>management"]
   cache["Nix binary<br/>cache"]
+  env["Environment<br/>variables"]
   backups["Backups"]
   vpn["VPN"]
   logger["Logger"]
@@ -65,11 +65,9 @@ flowchart RL
   management --> limits
   resize --> limits
   resize --> sandbox
-  env --> sandbox
   egress --> sandbox
   permissions --> egress
   secrets --> egress
-  ports --> egress
   ssl --> secrets
   ssl --> ports
   services --> ports
@@ -79,7 +77,7 @@ flowchart RL
   packs --> reproducible
   project --> reproducible
   project --> mounts
-  packages --> reproducible
+  reproducible --> packages
   cache --> packages
 
   classDef later stroke-dasharray: 5 4
