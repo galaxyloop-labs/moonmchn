@@ -51,8 +51,7 @@ None.
   `/tmp`.
 - A system that is root's: GNU coreutils and bash, which is also `sh`, in `/bin`,
   `/usr/bin/env`, and Nix's configuration and the CA bundle in `/etc`. Each is a file of the
-  image's own, with no link into the store, so the session user replaces nothing a root
-  process runs or trusts.
+  image's own, with no link into the store, so the session user replaces none of them.
 - The two programs in `/bin`, `coreutils` and `bash`, are statically linked and position
   independent: each is one file that loads nothing from the store, at a different address in
   each process.
@@ -69,7 +68,9 @@ None.
   profile, and Nix's default profile, `/nix/var/nix/profiles/default`, where Nix and OpenSSL
   live. `mchn exec` gets that `PATH`. A login shell, which `mchn shell` opens, reads
   `/etc/profile`, which puts those two directories first for `moonmchn`: there a package it
-  installs wins by name, even over a command of `/bin`.
+  installs wins by name, even over a command of `/bin`. For root too, a name `/bin` lacks,
+  `nix` and `openssl` among them, resolves in those two directories: a root process sets
+  `PATH=/bin`.
 - Single-user Nix owned by `moonmchn`, with `nix-command` and `flakes` on, and `nixpkgs`
   pinned to the image's own revision. A one-off install inside a machine:
 
