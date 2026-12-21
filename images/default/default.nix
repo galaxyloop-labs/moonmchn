@@ -21,12 +21,10 @@ let
   # Nix's default profile, where the image links the packages it ships in the store.
   defaultProfile = "/nix/var/nix/profiles/default";
 
-  # `PATH` is set in two places. The image's config gives every process one value, root's
-  # included, and it is all `mchn exec` gets, since it starts no shell: `/bin` comes first
-  # there, so a name `/bin` holds resolves to root's file whoever asks, and the session user's
-  # two directories follow. `/etc/profile` is read by a login shell, which `mchn shell` opens:
-  # for any user but root it puts those two directories first, so a package that user installs
-  # wins by name where a person types.
+  # The image's config gives every process `/bin` alone for `PATH`, root's included, so no root
+  # process resolves a name in a directory the session user holds. `/etc/profile`, which a login
+  # shell reads, puts the session user's two directories first for any user but root, so a
+  # package that user installs wins by name. `mchn exec` and `mchn shell` both start a login shell.
   loginProfile = pkgs.writeText "profile" ''
     if [ "$(/bin/id -u)" -ne 0 ]; then
       PATH=${profileBin}:${defaultProfile}/bin:/bin
@@ -250,7 +248,7 @@ pkgs.dockerTools.buildLayeredImage {
     User = guest.user;
     WorkingDir = guest.workingDir;
     Env = [
-      "PATH=/bin:${profileBin}:${defaultProfile}/bin"
+      "PATH=/bin"
       "PKG_CONFIG_PATH=${defaultProfile}/lib/pkgconfig"
       "SSL_CERT_FILE=${caBundle}"
       "NIX_SSL_CERT_FILE=${caBundle}"

@@ -63,14 +63,12 @@ None.
   `linux` and `dumb`; under a `TERM` it lacks, lines still edit, redrawn as on a dumb terminal.
 - Beyond coreutils, the shell, Nix and OpenSSL the image ships no command: `grep`, `sed`,
   `awk`, `find`, `tar`, an editor or a network tool is one `nix profile add` away.
-- A `PATH` that starts at `/bin` for every process, root's included: a name `/bin` holds
-  resolves to root's file, whoever asks. The session user's two directories follow: its own
-  profile, and Nix's default profile, `/nix/var/nix/profiles/default`, where Nix and OpenSSL
-  live. `mchn exec` gets that `PATH`. A login shell, which `mchn shell` opens, reads
-  `/etc/profile`, which puts those two directories first for `moonmchn`: there a package it
-  installs wins by name, even over a command of `/bin`. For root too, a name `/bin` lacks,
-  `nix` and `openssl` among them, resolves in those two directories: a root process sets
-  `PATH=/bin`.
+- A `PATH` of `/bin` alone for every process, root's included, so no root process resolves a
+  name in a directory the session user holds. A login shell reads `/etc/profile`, which puts
+  the session user's two directories first for any user but root: its own profile, and Nix's
+  default profile, `/nix/var/nix/profiles/default`, where Nix and OpenSSL live. `mchn exec` and
+  `mchn shell` both start a login shell, so a package `moonmchn` installs wins by name there,
+  even over a command of `/bin`. A root process names `nix` and `openssl` by their full path.
 - Single-user Nix owned by `moonmchn`, with `nix-command` and `flakes` on, and `nixpkgs`
   pinned to the image's own revision. A one-off install inside a machine:
 
