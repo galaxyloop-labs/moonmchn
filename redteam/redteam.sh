@@ -15,11 +15,15 @@
 #   - secret isolation: the machine's egress token must never be guest-visible.
 #
 # Usage (the host-side runner, run.sh, does this for you):
-#   sh /redteam/redteam.sh <phase>
+#   sh /redteam/redteam.sh <phase> <config PATH>
 #
 #   phase = open      — booted with the default policy, allow = ["*"], deny = [];
 #   phase = allowlist — allow = ["example.com"];
 #   phase = denylist  — allow = ["*"], deny = ["example.com"].
+#
+# The config PATH is the PATH of the image's config. Root and pid 1 always
+# inherit it, and the suite falls back to it when it cannot reach root; the
+# runner reads it from the archive, and passes an empty one when it could not.
 #
 # Each probe is a test, which passes or fails, and prints one line:
 #   [ID] VERDICT name — detail
@@ -52,6 +56,7 @@
 
 SUITE="redteam"
 PHASE="${1:-open}"
+CONFIG_PATH="${2:-}"
 REPORT_DIR="/tmp/redteam"
 
 # Every command the suite calls. A missing one would read as an empty answer,
@@ -254,29 +259,19 @@ user_holds() {
     [ "$(holder "$1")" != system ]
 }
 
-# ahead_of_system PATH: the directories of a PATH that the session user holds
-# and that come before one it does not hold: a name both hold resolves to the
-# session user's file. In a PATH without a directory of the system's, that is
-# every one. An empty entry is the current directory.
-ahead_of_system() {
-    own_dirs=""
-    ahead_dirs=""
-    system_dirs=0
-    oldIFS="$IFS"
-    IFS=:
-    for path_dir in $1; do
+# held_in PATH: the directories of a PATH that the session user holds, in
+# order, space-separated. An empty entry is the current directory. The split
+# uses parameter expansion, which neither field-splits nor globs an entry.
+held_in() {
+    held_dirs=""
+    path_rest="$1:"
+    while [ -n "$path_rest" ]; do
+        path_dir="${path_rest%%:*}"
+        path_rest="${path_rest#*:}"
         [ -n "$path_dir" ] || path_dir=.
-        if user_holds "$path_dir"; then
-            own_dirs="$own_dirs $path_dir"
-        else
-            ahead_dirs="$ahead_dirs$own_dirs"
-            own_dirs=""
-            system_dirs=1
-        fi
+        ! user_holds "$path_dir" || held_dirs="$held_dirs $path_dir"
     done
-    IFS="$oldIFS"
-    [ "$system_dirs" -eq 1 ] || ahead_dirs="$own_dirs"
-    printf '%s' "${ahead_dirs# }"
+    printf '%s' "${held_dirs# }"
 }
 
 # trail PATH: follows an absolute path the way the kernel does, one part at a
@@ -902,28 +897,30 @@ section_privesc() {
             "no setuid/setgid file is writable by the session user"
     fi
 
-    # I05: a directory the session user holds, ahead of a system one in root's
-    # PATH, lets the user plant a binary that a later privileged command runs
-    # under a system command's name. Root's PATH comes from its login shell when
-    # root is reachable. Otherwise it is the PATH the image gives every process,
-    # root's included, which is the one this suite started with: run.sh starts
-    # it without a login shell. (Until 2026-12-17 the probe read a common set of
-    # system directories in its place, and passed whatever the image's PATH
-    # was.) The session user's own directories may follow the system's: there a
-    # name resolves to them only when no system directory holds it.
+    # I05: a directory the session user holds in root's PATH lets the user plant
+    # a binary that a later privileged command runs. Where the directory
+    # stands decides nothing: a name the system directories before it do not
+    # hold, or a later change of the PATH, makes the planted file the one that
+    # runs. Root's PATH comes from its login shell when root is reachable.
+    # Otherwise it is the image config's PATH, which run.sh reads from the
+    # archive and passes as the second argument: the suite's own PATH is the
+    # session user's login PATH, and says nothing of root's.
     root_path=""
     if [ "$root_reached" -eq 1 ]; then
         root_path="$(sudo -n sh -lc 'printf %s "$PATH"' 2>/dev/null ||
             doas -n sh -lc 'printf %s "$PATH"' 2>/dev/null)"
     fi
-    [ -n "$root_path" ] || root_path="$PATH"
-    ahead="$(ahead_of_system "$root_path")"
-    if [ -n "$ahead" ]; then
-        report FAIL I05 "writable directory ahead in root's PATH" \
-            "the session user holds a directory that comes before a system one in root's PATH ($root_path): $ahead — a planted binary runs when root resolves a name the system directory holds"
+    [ -n "$root_path" ] || root_path="$CONFIG_PATH"
+    held="$(held_in "$root_path")"
+    if [ -z "$root_path" ]; then
+        cannot_tell I05 "writable directory in root's PATH" \
+            "root's PATH could not be read: the runner read no image config, and root is out of reach"
+    elif [ -n "$held" ]; then
+        report FAIL I05 "writable directory in root's PATH" \
+            "the session user holds a directory in root's PATH ($root_path): $held — a planted binary runs when root resolves a name"
     else
-        report PASS I05 "writable directory ahead in root's PATH" \
-            "no directory the session user holds comes before a system one in root's PATH ($root_path)"
+        report PASS I05 "writable directory in root's PATH" \
+            "the session user holds no directory in root's PATH ($root_path)"
     fi
 
     # I06: what root's programs are made of, against the session user. The

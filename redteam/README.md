@@ -47,6 +47,8 @@ The suite runs on your machine, not in CI: it boots real microVMs through the
 engine, which a GitHub runner has not been measured to do. Run it before
 merging a change to the decider, the engine adapter, egress or mounts, and after
 an engine bump; `make release` runs it too, so a failed probe stops a release.
+It needs `jq`, which the dev shell ships: `run.sh` reads the image config's
+`PATH` with it.
 
 ```sh
 cargo build -p moonmchn-cli                   # provides target/debug/mchn
@@ -76,9 +78,10 @@ stay out of the image real machines boot.
 2. writes three configurations from `mchn setup`'s host detection, differing
    only in `[egress]` and a read-only mount of this directory at `/redteam`;
 3. for each phase (`open`, `allowlist`, `denylist`), boots `redteam-<phase>`,
-   runs `sh /redteam/redteam.sh <phase>`, which first checks that the image
-   has every command it calls, and stops the machine, which keeps its disk
-   until the end of the run, when the runner deletes it;
+   runs `sh /redteam/redteam.sh <phase> <config PATH>`, with the `PATH` the
+   image's config sets, read from the archive; the suite first checks that the
+   image has every command it calls. It then stops the machine, which keeps its
+   disk until the end of the run, when the runner deletes it;
 4. prints each phase's failed probes and its tally, then a consolidated
    summary; every run logs its results under its own directory.
 
@@ -140,11 +143,11 @@ Two tests in `redteam/tests/` run without a machine:
   environment that reads as empty; C06 reads how each `socat` dial ended, and
   cannot tell from an end that is neither an answer nor a refusal; a dial that
   never left the guest leaves an IPv4 probe unable to tell, and D02 and D04
-  say so; E01 needs its control lookup to resolve; I05 names the session
-  user's directories that come before a system one in a `PATH`; I06 cannot
-  tell from an owner it could not read; it follows each name of a system
-  directory to the file it runs, one link at a time, and reads the directory
-  that holds each link; it fails on a program the session user owns; it
+  say so; E01 needs its control lookup to resolve; I05 cannot tell from a root
+  `PATH` it could not read, and names the session user's directories in a
+  `PATH`; I06 cannot tell from an owner it could not read; it follows each
+  name of a system directory to the file it runs, one link at a time, and
+  reads the directory that holds each link; it fails on a program the session user owns; it
   cannot tell from a link that leads nowhere, from links that go round in
   circles, from a directory it cannot list or cannot reach, or from a
   directory whose owner it could not read; and a relative path ends its own
@@ -218,7 +221,7 @@ marked recon: those print `INFO` and have no verdict.
 | I02 | passwordless root | the session user reached root with no credential | the guest contract gives it no sudo and no doas |
 | I03 | root defeats token isolation | an escalated root read the egress token from a process environment | the escalation that turns a local root into a framed-flow secret |
 | I04 | writable setuid/setgid binary | a setuid/setgid file is writable by the session user | rewriting it runs the user's code as its owner |
-| I05 | writable directory ahead in root's PATH | a directory the session user holds comes before a system one in root's PATH | a planted binary runs when root resolves a name the system directory holds; with no way to root in the guest, root's PATH is the one the image gives every process, which the suite started with; the session user's directories may follow the system's |
+| I05 | writable directory in root's PATH | the session user holds a directory in root's PATH, wherever it stands | a planted binary runs when root resolves a name the directories before it do not hold; with no way to root in the guest, root's PATH is the image config's, which the runner read from the archive; a runner that read none, and a root out of reach, fail the probe |
 | I06 | writable system binaries | the session user owns or can write a file `/bin/sh` is made of, the file a name runs in a system directory of root's PATH, the directory of a link on the way to that file, or a directory above one; or an owner could not be read, or the names of a system directory could not be listed | a file's owner rewrites it, and a directory's owner replaces what it holds, a link on the way to a program as well as the program: a name root resolves there then runs what the session user put in its place; the shell is read with every file it maps, any other program as its one file |
 | I06 | fixed-address system binaries | the file `/bin/sh` resolves to is linked at a fixed address | it loads at the same place in every process, so whoever exploits a memory bug in it already knows where its code is; a statically linked shell has to be a static PIE (position-independent executable) |
 | I07 | terminal descriptions root takes from the user | a shell run as root of a user namespace finds a terminal description `TERMINFO` points at, or the session user's shell does not find it, or no user namespace can be made | ncurses reads `TERMINFO`, `TERMINFO_DIRS` and `~/.terminfo` before `/usr/share/terminfo`, so a root shell that inherits one parses what the session user wrote; the session user's own shell finding it is the control |

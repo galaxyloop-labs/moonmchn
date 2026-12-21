@@ -260,9 +260,9 @@ same "a system directory is not held" "not held" "$(holds /)"
 same "a directory that does not exist yet, under a system one, is not held" \
     "not held" "$(holds "/not-there-$$/bin")"
 
-# ahead PATH: the directories `ahead_of_system` names in a PATH, for a session
-# user that holds what sits under /home and /nix, and the current directory.
-ahead() {
+# held PATH: the directories `held_in` names in a PATH, for a session user that
+# holds what sits under /home and /nix, and the current directory.
+held() {
     (
         user_holds() {
             case "$1" in
@@ -270,20 +270,30 @@ ahead() {
                 *) return 1 ;;
             esac
         }
-        ahead_of_system "$1"
+        held_in "$1"
     )
 }
 
-same "a PATH that starts at the system's directory has none of the user's ahead of it" \
-    "" "$(ahead /bin:/home/moonmchn/.nix-profile/bin:/nix/var/nix/profiles/default/bin)"
-same "the user's directories that come before /bin are ahead of it" \
+same "a PATH of the system's directory alone holds none of the user's" \
+    "" "$(held /bin)"
+same "the user's directories that follow /bin are named" \
     "/home/moonmchn/.nix-profile/bin /nix/var/nix/profiles/default/bin" \
-    "$(ahead /home/moonmchn/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/bin)"
-same "a directory of the user's between two system ones is ahead of the second" \
-    "/home/moonmchn/bin" "$(ahead /usr/bin:/home/moonmchn/bin:/bin)"
-same "in a PATH without a system directory, every directory of the user's is ahead" \
-    "/home/moonmchn/bin" "$(ahead /home/moonmchn/bin)"
-same "an empty entry is the current directory" "." "$(ahead /usr/bin::/bin)"
+    "$(held /bin:/home/moonmchn/.nix-profile/bin:/nix/var/nix/profiles/default/bin)"
+same "a directory of the user's between two system ones is named" \
+    "/home/moonmchn/bin" "$(held /usr/bin:/home/moonmchn/bin:/bin)"
+same "an empty entry is the current directory" "." "$(held /usr/bin::/bin)"
+same "a trailing empty entry is the current directory" "." "$(held /bin:)"
+
+# With root out of reach and no config PATH from the runner, I05 has nothing to judge.
+out="$(
+    # shellcheck disable=SC2034 # read by section_privesc
+    CONFIG_PATH=""
+    find() { :; }
+    has() { return 1; }
+    section_privesc 2>&1
+)"
+expect "a root PATH that could not be read leaves I05 unable to tell" "$out" \
+    I05 "FAIL writable directory in root's PATH — cannot tell: root's PATH could not be read"
 
 # --- The owner of a path ---------------------------------------------------------
 

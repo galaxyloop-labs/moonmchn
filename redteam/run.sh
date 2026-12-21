@@ -291,6 +291,17 @@ run_phase() {
 
     write_config "$allow" "$deny"
 
+    # The image config's PATH, which root and pid 1 get. A login shell replaces
+    # it for the session user, so the suite cannot read it inside. Empty when
+    # the image is no archive on disk or nothing could be read. The archive may
+    # be anyone's, so its config's name follows `--`.
+    config_path=""
+    if [ -f "$IMAGE" ]; then
+        config="$(tar -xOf "$IMAGE" manifest.json | jq -r '.[0].Config')"
+        config_path="$(tar -xOf "$IMAGE" -- "$config" |
+            jq -r '.config.Env[]? | select(startswith("PATH="))' | cut -d= -f2-)"
+    fi
+
     if [ -n "$IMAGE" ]; then
         "$MCHN" start "$name" --image "$IMAGE" >>"$report" 2>&1 ||
             { printf '  %s boot failed — see %s\n' "$NO" "$report"; return 2; }
@@ -306,7 +317,7 @@ run_phase() {
     # printed by the caller from that file.
     rc_file="$RUN_DIR/.rc-$phase"
     {
-        "$MCHN" exec "$name" --no-tty -- sh /redteam/redteam.sh "$phase"
+        "$MCHN" exec "$name" --no-tty -- sh /redteam/redteam.sh "$phase" "$config_path"
         printf '%s\n' "$?" >"$rc_file"
     } >>"$report" 2>&1
     suite_rc="$(cat "$rc_file" 2>/dev/null || printf '1')"
