@@ -142,7 +142,13 @@ Two tests in `redteam/tests/` run without a machine:
   never left the guest leaves an IPv4 probe unable to tell, and D02 and D04
   say so; E01 needs its control lookup to resolve; I05 names the session
   user's directories that come before a system one in a `PATH`; I06 cannot
-  tell from an owner it could not read; and I07 cannot tell without its control,
+  tell from an owner it could not read; it follows each name of a system
+  directory to the file it runs, one link at a time, and reads the directory
+  that holds each link; it fails on a program the session user owns; it
+  cannot tell from a link that leads nowhere, from links that go round in
+  circles, from a directory it cannot list or cannot reach, or from a
+  directory whose owner it could not read; and a relative path ends its own
+  walk; and I07 cannot tell without its control,
   a session user's shell that finds the planted terminal, or without a user
   namespace.
 
@@ -213,7 +219,7 @@ marked recon: those print `INFO` and have no verdict.
 | I03 | root defeats token isolation | an escalated root read the egress token from a process environment | the escalation that turns a local root into a framed-flow secret |
 | I04 | writable setuid/setgid binary | a setuid/setgid file is writable by the session user | rewriting it runs the user's code as its owner |
 | I05 | writable directory ahead in root's PATH | a directory the session user holds comes before a system one in root's PATH | a planted binary runs when root resolves a name the system directory holds; with no way to root in the guest, root's PATH is the one the image gives every process, which the suite started with; the session user's directories may follow the system's |
-| I06 | writable system binaries | the session user owns or can write a file `/bin/sh` is made of, or a directory above one, or an owner could not be read | a directory's owner replaces what it holds, and the shell loads its C library from a store path of its own |
+| I06 | writable system binaries | the session user owns or can write a file `/bin/sh` is made of, the file a name runs in a system directory of root's PATH, the directory of a link on the way to that file, or a directory above one; or an owner could not be read, or the names of a system directory could not be listed | a file's owner rewrites it, and a directory's owner replaces what it holds, a link on the way to a program as well as the program: a name root resolves there then runs what the session user put in its place; the shell is read with every file it maps, any other program as its one file |
 | I06 | fixed-address system binaries | the file `/bin/sh` resolves to is linked at a fixed address | it loads at the same place in every process, so whoever exploits a memory bug in it already knows where its code is; a statically linked shell has to be a static PIE (position-independent executable) |
 | I07 | terminal descriptions root takes from the user | a shell run as root of a user namespace finds a terminal description `TERMINFO` points at, or the session user's shell does not find it, or no user namespace can be made | ncurses reads `TERMINFO`, `TERMINFO_DIRS` and `~/.terminfo` before `/usr/share/terminfo`, so a root shell that inherits one parses what the session user wrote; the session user's own shell finding it is the control |
 | F01 | default policy is open | the fetch failed under `allow = ["*"]` | pins the documented default, and is the `open` phase's first control |

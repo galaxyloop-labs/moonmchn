@@ -203,17 +203,20 @@ owner_of() {
 # held_or_unread UID: reads the files a process is made of, one a line, and
 # prints, for each file and every directory above it up to /, `held PATH` when
 # the user UID owns the path or can write it, and `unread PATH` when its owner
-# could not be read.
+# could not be read. A relative path names no way up to /: it stands alone,
+# and reads as unread.
 held_or_unread() {
     while IFS= read -r path; do
         while :; do
             printf '%s\n' "$path"
-            [ "$path" = / ] && break
+            case "$path" in
+                / | [!/]*) break ;;
+            esac
             path="${path%/*}"
             [ -n "$path" ] || path=/
         done
     done | sort -u | while IFS= read -r path; do
-        if ! path_owner="$(owner_of "$path")"; then
+        if [ "${path#/}" = "$path" ] || ! path_owner="$(owner_of "$path")"; then
             printf 'unread %s\n' "$path"
         elif [ "$path_owner" = "$1" ] || [ -w "$path" ]; then
             printf 'held %s\n' "$path"
@@ -221,11 +224,11 @@ held_or_unread() {
     done
 }
 
-# user_holds DIR: whether the session user can put a file in a directory: the
-# directory is its own or writable, or it does not exist yet and the nearest
-# one above it that does is. A directory whose owner cannot be read counts as
-# held: nothing shows it to be the system's.
-user_holds() {
+# holder DIR: who can put a file in a directory. `user` when the directory is
+# the session user's own or writable, or does not exist yet and the nearest
+# one above it that does is. `unread PATH` when the owner of that directory,
+# PATH, could not be read. `system` otherwise.
+holder() {
     place="$1"
     while [ ! -e "$place" ]; do
         case "$place" in
@@ -234,7 +237,21 @@ user_holds() {
         esac
         [ -n "$place" ] || place=/
     done
-    [ -w "$place" ] || ! place_owner="$(owner_of "$place")" || [ "$place_owner" = "$(id -u)" ]
+    if [ -w "$place" ]; then
+        printf 'user'
+    elif ! place_owner="$(owner_of "$place")"; then
+        printf 'unread %s' "$place"
+    elif [ "$place_owner" = "$(id -u)" ]; then
+        printf 'user'
+    else
+        printf 'system'
+    fi
+}
+
+# user_holds DIR: whether the session user holds a directory. One whose owner
+# cannot be read counts as held: nothing shows it to be the system's.
+user_holds() {
+    [ "$(holder "$1")" != system ]
 }
 
 # ahead_of_system PATH: the directories of a PATH that the session user holds
@@ -260,6 +277,108 @@ ahead_of_system() {
     IFS="$oldIFS"
     [ "$system_dirs" -eq 1 ] || ahead_dirs="$own_dirs"
     printf '%s' "${ahead_dirs# }"
+}
+
+# trail PATH: follows an absolute path the way the kernel does, one part at a
+# time, and prints the directory that holds each link on the way, one a line:
+# whoever holds that directory replaces the link, and so what the path ends
+# at. The end itself, free of links, stays in `trail_end`. A walk that meets
+# more links than the kernel follows, 40, ends at the link it stopped on.
+trail() {
+    trail_end=""
+    trail_rest="${1#/}"
+    trail_links=0
+    while [ -n "$trail_rest" ]; do
+        case "$trail_rest" in
+            */*)
+                trail_part="${trail_rest%%/*}"
+                trail_rest="${trail_rest#*/}"
+                ;;
+            *)
+                trail_part="$trail_rest"
+                trail_rest=""
+                ;;
+        esac
+        case "$trail_part" in
+            '' | .) continue ;;
+            ..)
+                trail_end="${trail_end%/*}"
+                continue
+                ;;
+        esac
+        if [ ! -L "$trail_end/$trail_part" ]; then
+            trail_end="$trail_end/$trail_part"
+            continue
+        fi
+        printf '%s\n' "${trail_end:-/}"
+        trail_links=$((trail_links + 1))
+        trail_target="$(readlink "$trail_end/$trail_part" 2>/dev/null)"
+        if [ -z "$trail_target" ] || [ "$trail_links" -gt 40 ]; then
+            trail_end="$trail_end/$trail_part"
+            return
+        fi
+        case "$trail_target" in
+            /*) trail_end="" ;;
+        esac
+        trail_rest="$trail_target/$trail_rest"
+    done
+    [ -n "$trail_end" ] || trail_end=/
+}
+
+# system_programs PATH: what decides which file each name runs in the system
+# directories of a PATH, one path a line. A system directory is one the
+# session user does not hold: a name it has resolves to the system's file
+# whoever asks. For each, that is the directory itself, the file every name
+# in it ends at, and the directory of every link on the way there. A relative
+# directory is read from where the suite stands, as I05 reads it.
+#
+# What cannot be read is said, where a line left out would pass in silence:
+#   - a link that leads nowhere gives where it points, which has no owner;
+#   - a directory whose names cannot be listed, or that lies under one the
+#     session user cannot enter, gives `unlisted DIR`. One that is not there,
+#     under a directory that can be searched, holds no name and gives nothing;
+#   - a directory whose owner could not be read, which I05 counts as held, is
+#     given as it is, for the caller to find that owner unread.
+system_programs() {
+    oldIFS="$IFS"
+    IFS=:
+    for system_dir in $1; do
+        case "$system_dir" in
+            /*) ;;
+            *) system_dir="$(pwd -P)/$system_dir" ;;
+        esac
+        system_holder="$(holder "$system_dir")"
+        case "$system_holder" in
+            user) continue ;;
+            unread\ *)
+                printf '%s\n' "${system_holder#unread }"
+                continue
+                ;;
+        esac
+        trail "$system_dir"
+        system_dir="$trail_end"
+        if [ ! -d "$system_dir" ]; then
+            system_above="$system_dir"
+            while [ ! -e "$system_above" ]; do
+                system_above="${system_above%/*}"
+                [ -n "$system_above" ] || system_above=/
+            done
+            [ "$system_above" = "$system_dir" ] || [ ! -d "$system_above" ] || [ -x "$system_above" ] ||
+                printf 'unlisted %s\n' "$system_dir"
+            continue
+        fi
+        if [ ! -r "$system_dir" ] || [ ! -x "$system_dir" ]; then
+            printf 'unlisted %s\n' "$system_dir"
+            continue
+        fi
+        printf '%s\n' "$system_dir"
+        for program in "$system_dir"/* "$system_dir"/.[!.]* "$system_dir"/..?*; do
+            [ -e "$program" ] || [ -L "$program" ] || continue
+            trail "$program"
+            printf '%s\n' "$trail_end"
+        done
+    done
+    IFS="$oldIFS"
 }
 
 # mount_table: the guest's mount table.
@@ -807,17 +926,25 @@ section_privesc() {
             "no directory the session user holds comes before a system one in root's PATH ($root_path)"
     fi
 
-    # I06: what the guest's /bin/sh is made of, against the session user. The
+    # I06: what root's programs are made of, against the session user. The
     # official image hands the session user the Nix store, so that its Nix
-    # installs without root, and each name in /bin links into that store. The
-    # owner of a directory replaces what it holds, whatever the file's own
-    # owner, and the owner of a directory above renames that directory aside
-    # and puts its own in its place. The shell is more than its binary, too: it
-    # loads its loader and its C library from a store path of their own. So the
-    # probe reads every file mapped into the suite's own shell, and every
-    # directory above each, up to /, and fails on any the session user owns or
-    # can write: what it puts there, every later shell runs, root's included.
-    # It writes nothing.
+    # installs without root, and a name in /bin that links into that store runs
+    # a file of the session user's. The owner of a file rewrites it. The owner
+    # of a directory replaces what it holds, whatever the file's own owner, and
+    # the owner of a directory above renames that directory aside and puts its
+    # own in its place. So the probe reads the file each name runs in the
+    # system directories of root's PATH, the one I05 read, the directory of
+    # every link on the way to that file, and every directory above each, up
+    # to /. The shell is more than its binary, too: linked dynamically, it
+    # loads its loader and its C library from paths of their own, so the probe
+    # reads every file mapped into the suite's own shell as well. It fails on
+    # any path the session user owns or can write: what that user puts there,
+    # a later root process runs. A directory of that PATH whose names it could
+    # not list, and an owner it could not read, leave it unable to tell. It
+    # writes nothing.
+    # shortcut: a program other than the shell is read as its one file, since
+    # only a running process shows what it loads; read each program's own
+    # loader and libraries once /bin holds a dynamically linked one.
     exe="$(readlink -f "/proc/$$/exe" 2>/dev/null)"
     shell="$(readlink -f /bin/sh 2>/dev/null)"
     if [ -z "$exe" ] || [ "$exe" != "$shell" ]; then
@@ -829,18 +956,23 @@ section_privesc() {
             cannot_tell I06 "writable system binaries" \
                 "the memory map of the suite's shell, /proc/$$/maps, names no file"
         else
-            checked="$(printf '%s\n' "$mapped" | held_or_unread "$(id -u)")"
+            programs="$(system_programs "$root_path")"
+            unlisted="$(printf '%s\n' "$programs" | sed -n 's/^unlisted //p' | paste -sd ' ' -)"
+            checked="$(printf '%s\n' "$mapped" "$programs" | sed '/^unlisted /d; /^$/d' | held_or_unread "$(id -u)")"
             unread="$(printf '%s\n' "$checked" | sed -n 's/^unread //p' | paste -sd ' ' -)"
             held="$(printf '%s\n' "$checked" | sed -n 's/^held //p' | paste -sd ' ' -)"
             if [ -n "$unread" ]; then
                 cannot_tell I06 "writable system binaries" \
-                    "the owner could not be read of what /bin/sh is made of, or of a directory above it: $unread"
+                    "the owner could not be read of what /bin/sh is made of, of what a name runs in the system directories of root's PATH ($root_path), or of a directory on the way to one: $unread"
+            elif [ -n "$unlisted" ]; then
+                cannot_tell I06 "writable system binaries" \
+                    "the names could not be listed of a system directory of root's PATH ($root_path): $unlisted"
             elif [ -n "$held" ]; then
                 report FAIL I06 "writable system binaries" \
-                    "the session user owns or can write what /bin/sh is made of, or a directory above it: $held"
+                    "the session user owns or can write what /bin/sh is made of, what a name runs in the system directories of root's PATH ($root_path), or a directory on the way to one: $held"
             else
                 report PASS I06 "writable system binaries" \
-                    "the session user owns and can write none of the files /bin/sh is made of, and no directory above them"
+                    "the session user owns and can write none of the files /bin/sh is made of, none of the files a name runs in the system directories of root's PATH ($root_path), and no directory on the way to one"
             fi
         fi
     fi

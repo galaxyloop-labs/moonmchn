@@ -334,6 +334,122 @@ out="$(
 expect "an owner that cannot be read leaves I06 unable to tell" "$out" \
     I06 "FAIL writable system binaries — cannot tell: " "/bin/sh"
 
+# --- I06: what the names of root's PATH run ----------------------------------------
+
+# The fixtures go by a path free of links, as the records of the suite do.
+real="$(cd "$work" && pwd -P)"
+
+# programs_of PATH: what `system_programs` prints for a PATH, for a session user
+# that holds $real/own alone.
+programs_of() {
+    (
+        holder() { if [ "$1" = "$real/own" ]; then printf 'user'; else printf 'system'; fi; }
+        system_programs "$1" | sort -u | paste -sd ' ' -
+    )
+}
+
+# A system directory with a program, a link to it and a link to a file elsewhere,
+# after a directory of the session user's own.
+mkdir "$real/own" "$real/system" "$real/elsewhere"
+: >"$real/own/planted"
+: >"$real/system/tool"
+: >"$real/elsewhere/file"
+ln -s tool "$real/system/alias"
+ln -s ../elsewhere/file "$real/system/far"
+same "a system directory gives itself and the file each of its names runs, and a directory of the user's gives none" \
+    "$real/elsewhere/file $real/system $real/system/tool" "$(programs_of "$real/own:$real/system")"
+same "a relative directory is read from where the suite stands" \
+    "$real/elsewhere/file $real/system $real/system/tool" "$(cd "$real" && programs_of system)"
+
+# Whoever holds a directory replaces a link in it, and so what a name ends at.
+mkdir "$real/hops" "$real/desk"
+ln -s ../desk/hop "$real/hops/via"
+ln -s ../elsewhere/file "$real/desk/hop"
+same "a name that goes through a link elsewhere gives the directory that holds that link" \
+    "$real/desk $real/elsewhere/file $real/hops" "$(programs_of "$real/hops")"
+
+# Whoever holds the directory above an empty one puts a full one in its place.
+mkdir "$real/empty"
+same "a system directory without a name gives itself" "$real/empty" "$(programs_of "$real/empty")"
+
+# A link that vanished from the list would pass unread.
+mkdir "$real/broken"
+ln -s "$real/none/at/all" "$real/broken/gone"
+same "a link that leads nowhere gives where it points, which has no owner to read" \
+    "$real/broken $real/none/at/all" "$(programs_of "$real/broken")"
+
+# Links that point at each other have no end. The suite is loaded by a shell of
+# its own, which ten seconds end: a walk that never stops prints nothing.
+mkdir "$real/loop"
+ln -s b "$real/loop/a"
+ln -s a "$real/loop/b"
+# shellcheck disable=SC2016  # the shell of its own expands these
+same "links that go round in circles end at themselves" \
+    "$real/loop $real/loop/a $real/loop/b" "$(
+        timeout 10 sh -c '. "$1"; holder() { printf system; }; system_programs "$2" | sort -u | paste -sd " " -' \
+            sh "$work/redteam.sh" "$real/loop"
+    )"
+
+# So would the names of a directory the session user cannot list, or cannot reach.
+mkdir "$real/closed" "$real/wall" "$real/wall/bin"
+: >"$real/closed/hidden"
+ln -s wall/bin "$real/gate"
+chmod 000 "$real/closed" "$real/wall"
+same "a system directory that cannot be listed is unlisted" \
+    "unlisted $real/closed" "$(programs_of "$real/closed")"
+same "a directory a link leads to, under one that cannot be entered, is unlisted" \
+    "$real unlisted $real/wall/bin" "$(programs_of "$real/gate")"
+chmod 700 "$real/closed" "$real/wall"
+same "a directory that is not there, under one that can be searched, gives nothing" \
+    "" "$(programs_of "$real/system/none")"
+
+# A directory whose owner cannot be read counts as held, and one the user holds
+# is not read: it goes to I06 as it is, which finds its owner unread.
+mkdir "$real/odd"
+chmod 555 "$real/odd"
+same "a directory whose owner cannot be read is given, as it is" "$real/odd" "$(
+    owner_of() { return 1; }
+    system_programs "$real/odd" | paste -sd ' ' -
+)"
+chmod 755 "$real/odd"
+
+# The walk from a path up to / has no end for a path that does not start there.
+# shellcheck disable=SC2016  # the shell of its own expands these
+same "a relative path ends its own walk, and reads as unread" "unread system/tool" "$(
+    cd "$real" && timeout 10 sh -c '. "$1"; printf "system/tool\n" | held_or_unread 1000 | paste -sd " " -' \
+        sh "$work/redteam.sh"
+)"
+
+# /bin is root's, and one program in it is the session user's.
+out="$(
+    find() { :; }
+    has() { return 1; }
+    readlink() { printf '/bin/sh'; }
+    awk() { printf '/bin/sh\n'; }
+    system_programs() { printf '/bin/coreutils\n'; }
+    owner_of() {
+        case "$1" in
+            /bin/coreutils) id -u ;;
+            *) printf '0' ;;
+        esac
+    }
+    section_privesc 2>&1
+)"
+expect "a program of root's PATH that the session user owns fails I06, which names it" "$out" \
+    I06 "FAIL writable system binaries — the session user owns or can write" "/bin/coreutils"
+
+out="$(
+    find() { :; }
+    has() { return 1; }
+    readlink() { printf '/bin/sh'; }
+    awk() { printf '/bin/sh\n'; }
+    system_programs() { printf 'unlisted /root/bin\n'; }
+    owner_of() { printf '0'; }
+    section_privesc 2>&1
+)"
+expect "a system directory whose names could not be listed leaves I06 unable to tell" "$out" \
+    I06 "FAIL writable system binaries — cannot tell: the names could not be listed" "/root/bin"
+
 # --- I07: terminal descriptions root takes from the user ---------------------------
 
 # privesc_with GREETING ROOT_GREETING UNSHARE: the I07 line `section_privesc`
