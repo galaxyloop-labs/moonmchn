@@ -1,16 +1,13 @@
 # Moon MCHN Changelog
 
-## unreleased
+## v0.4.0 - 2026-12-21
 
 ### Features
 
-- **BREAKING** Durable machines
+- **BREAKING** Durable machines [#12](https://github.com/galaxyloop-labs/moonmchn/pull/12) (@jodosha)
 
-  Machines are durable: `mchn stop` keeps a machine's disk, and a machine
-  keeps its image, until `mchn delete`. A script that relied on `mchn stop x && mchn start x`
-  for a fresh machine passes `--ephemeral`, or runs `mchn delete x && mchn start x`. Mount
-  sources must be host directories. The daemon no longer reads the records of machines that
-  v0.3.1 or earlier started.
+  Machines are durable: `mchn stop` keeps a machine, and a machine
+  keeps its image, until `mchn delete`. Use `mchn start NAME --ephemeral`, to create an ephemeral that is deleted with `mchn stop`.
 
   1. Before installing, stop the daemon and every machine with the version installed now:
      `mchn daemon stop --force`. That version discards each machine's disk as it stops it.
@@ -22,12 +19,34 @@
 
 ### Bug Fixes
 
+- **BREAKING** Root-owned system binaries [#21](https://github.com/galaxyloop-labs/moonmchn/pull/21) (@jodosha)
+
+  The default image ships GNU coreutils and bash in place of BusyBox. 312 commands
+  leave `PATH`, among them `grep`, `sed`, `awk`, `find`, `xargs`, `tar`, `gzip`, `ps`, `less`, `vi`,
+  `wget` and `ping`. coreutils comes without ACL, extended attributes, GMP and `stdbuf`.
+  `nix` and `openssl` moved from `/bin` to `/nix/var/nix/profiles/default/bin`, which is on `PATH`,
+  and OpenSSL's headers and libraries from `/include` and `/lib` to `/nix/var/nix/profiles/default`.
+  `PATH` now starts at `/bin`: under `mchn exec`, a package installed with Nix no longer runs in
+  place of a `/bin` command of the same name. Under `mchn shell` it still does.
+
+  1. Install the commands a machine needs with Nix, inside the machine:
+     `nix profile add nixpkgs#gnugrep`.
+  2. In scripts, call `nix` and `openssl` by name where they call `/bin/nix` or `/bin/openssl`.
+  3. Where `mchn exec` must run an installed package that shares its name with a `/bin` command,
+     call it by path: `/home/moonmchn/.nix-profile/bin/<name>`.
 - **deps**: Bump `pin-project-lite` because yanked (@jodosha)
 - **deps**: Bump `serde`, `serde_core`, `serde_derive` because of yanked version of `serde_derive` (@jodosha)
 - **deps**: Bump `serde_json` for RUSTSEC-2026-0659 (@jodosha)
 
+### Documentation
+
+- Reorder ROADMAP, features ahead of the sandbox (@jodosha)
+
 ### Chores
 
+- **deps**: Bump the github-actions group with 3 updates [#23](https://github.com/galaxyloop-labs/moonmchn/pull/23) (@dependabot[bot])
+- **deps**: Bump the cargo group across 1 directory with 2 updates [#22](https://github.com/galaxyloop-labs/moonmchn/pull/22) (@dependabot[bot])
+- **deps**: Bump the cargo group across 1 directory with 4 updates [#20](https://github.com/galaxyloop-labs/moonmchn/pull/20) (@dependabot[bot])
 - **deps**: Bump the cargo group across 1 directory with 3 updates [#18](https://github.com/galaxyloop-labs/moonmchn/pull/18) (@dependabot[bot])
 - **deps**: Bump the github-actions group with 4 updates [#19](https://github.com/galaxyloop-labs/moonmchn/pull/19) (@dependabot[bot])
 
