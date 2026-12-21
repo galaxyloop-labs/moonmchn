@@ -5,6 +5,7 @@ CLIFF ?= git-cliff
 ACTIONLINT ?= actionlint
 SHELLCHECK ?= shellcheck
 ZIZMOR ?= zizmor
+JQ ?= jq
 
 # The release version is [workspace.package] version in Cargo.toml. Cargo
 # cannot read a version from another file, so a VERSION file would be a second
@@ -78,22 +79,54 @@ test-unit: ## Run unit tests only (libraries and binary)
 test-integration: ## Run integration tests only (crates/*/tests/)
 	$(CARGO) test --workspace --all-features --test '*'
 
+# The Linux system the images are built for: this machine's CPU, as Nix names it.
+IMAGE_SYSTEM ?= $(shell uname -m | sed 's/^arm64$$/aarch64/; s/$$/-linux/')
+IMAGE_RESULT = $(CURDIR)/images/result-default
+IMAGE_ARCHIVE = $(CURDIR)/default.tar.gz
+
+.PHONY: image-build
+image-build: ## Build the default image for this machine's CPU and copy it to ./default.tar.gz
+	$(NIX) build ./images#packages.$(IMAGE_SYSTEM).default --out-link $(IMAGE_RESULT) --print-build-logs
+	# -f removes the previous copy first: it is read-only (0444, from the Nix store), so a plain
+	# overwrite fails; chmod then leaves it writable for the next run.
+	cp -Lf $(IMAGE_RESULT) $(IMAGE_ARCHIVE)
+	chmod u+w $(IMAGE_ARCHIVE)
+
 # The redteam suite boots a locally-built image with openssl and socat baked in, so its probes arm
 # themselves with no in-guest install (which fetches from github and is flaky). It is a Linux image;
 # on macOS Nix builds it through the configured Linux builder. The image is never published: images/
 # lib/naming.nix reserves `redteam` out of the set CI builds and publishes.
-REDTEAM_SYSTEM ?= $(shell uname -m | sed 's/^arm64$$/aarch64/; s/$$/-linux/')
 REDTEAM_RESULT = $(CURDIR)/images/result-redteam
 REDTEAM_IMAGE = $(CURDIR)/images/redteam.tar.gz
 
 .PHONY: redteam
 redteam: ## Build the redteam image and run the guest-side suite on live machines (ARGS="--phases open")
-	$(NIX) build ./images#packages.$(REDTEAM_SYSTEM).redteam --out-link $(REDTEAM_RESULT) --print-build-logs
+	$(NIX) build ./images#packages.$(IMAGE_SYSTEM).redteam --out-link $(REDTEAM_RESULT) --print-build-logs
 	# -f removes the previous copy first: it is read-only (0444, from the Nix store), so a plain
 	# overwrite fails; chmod then leaves it writable for the next run.
 	cp -Lf $(REDTEAM_RESULT) $(REDTEAM_IMAGE)
 	chmod u+w $(REDTEAM_IMAGE)
 	sh redteam/run.sh --image $(REDTEAM_IMAGE) $(ARGS)
+
+# An image archive, as `nix build ./images#...` and `make redteam` write it, is a `docker save`
+# tarball: manifest.json names the config file, which holds the image's metadata (Env, User,
+# WorkingDir, Labels, history, the layers' diff ids). tar finds the compression itself. IMAGE
+# defaults to the archive `make image-build` writes.
+#
+# The config's name is the archive's own word, and an archive may be anyone's. `--` ends tar's
+# options before it: without that, tar reads a name that starts with `-` as an option, and
+# `--use-compress-program=` runs the program it names.
+IMAGE ?= $(IMAGE_ARCHIVE)
+.PHONY: image-metadata
+image-metadata: ## Print an image archive's manifest and config as one JSON (IMAGE=./default.tar.gz)
+	@if [ ! -f '$(IMAGE)' ]; then \
+		echo 'image-metadata: no archive at $(IMAGE); run `make image-build`, or pass IMAGE=path/to/image.tar.gz' >&2; \
+		exit 1; \
+	fi
+	@manifest=$$(tar -xOf '$(IMAGE)' manifest.json) && \
+	config=$$(tar -xOf '$(IMAGE)' -- "$$(printf '%s' "$$manifest" | $(JQ) -r '.[0].Config')") && \
+	$(JQ) -n --argjson manifest "$$manifest" --argjson config "$$config" \
+		'{manifest: $$manifest, config: $$config}'
 
 .PHONY: doc
 doc: ## Build API docs; broken links and missing docs are errors

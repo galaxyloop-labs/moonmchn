@@ -9,16 +9,17 @@ suite read-only, captures the reports, and tears everything down.
 
 This is the tool for three jobs:
 
-- **Regression watch.** The run FAILs when a phase drifts from its blessed
-  baseline: a host artifact appears inside a fresh machine, a read-only mount
-  accepts a write, the guest link or a built-in-denied address answers, the
-  egress token leaks into the guest, or the session user escalates to a
-  privilege it must not reach. It watches the guest side the way
-  `crates/moonmchn/tests/egress.rs` watches the decider from the daemon side.
-- **Documented bypasses, confirmed.** The DNS channel, the default-open policy,
-  and deny-by-hostname against a hostile guest are all SPEC.md known
-  limitations. The suite confirms each one, so the docs stay honest and the
-  fixes have a check to flip when they land.
+- **Regression watch.** A probe fails, and the run with it, when a host
+  artifact appears inside a fresh machine, a read-only mount accepts a write,
+  the guest link or a built-in-denied address answers, the egress token leaks
+  into the guest, or the session user escalates to a privilege it must not
+  reach. It watches the guest side the way `crates/moonmchn/tests/egress.rs`
+  watches the decider from the daemon side.
+- **Documented limits, pinned.** The DNS channel, the default-open policy, and
+  deny-by-hostname against a hostile guest are all SPEC.md known limitations.
+  Each has a probe that passes while the limit stands, so the docs stay honest,
+  and that fails the day the limit closes, when the SPEC and the probe change
+  together.
 - **Escape-surface recon.** A real VM escape needs a vulnerability in the
   engine (smolvm/libkrun) or in what it exposes: virtio devices, vsock, the
   in-guest agent, the shared-filesystem path. The suite enumerates all of them
@@ -32,8 +33,8 @@ in the VMM, found by fuzzing its device emulation or auditing the agent
 protocol. What this suite does is everything short of that: it proves the policy
 walls hold (or break), it exercises every escape route and in-guest escalation
 the project cares about, and it maps the attack surface an escape would target.
-A FAIL is a boundary crossing you can report today; the recon lines are where a
-deeper hunt starts.
+A FAIL is a boundary crossed, or a weakness on the way to one, that you can act
+on today; the recon lines are where a deeper hunt starts.
 
 In [SECURITY.md](../docs/SECURITY.md) terms, the suite tests exactly the
 in-scope promises: host files outside mounts, host services and host addresses,
@@ -45,24 +46,26 @@ daemon's state.
 The suite runs on your machine, not in CI: it boots real microVMs through the
 engine, which a GitHub runner has not been measured to do. Run it before
 merging a change to the decider, the engine adapter, egress or mounts, and after
-an engine bump; `make release` runs it too, so a crossed boundary or a drift
-stops a release.
+an engine bump; `make release` runs it too, so a failed probe stops a release.
 
 ```sh
 cargo build -p moonmchn-cli                   # provides target/debug/mchn
 make redteam                                  # all three phases
 make redteam ARGS="--phases open,denylist"    # a quicker pass
 make redteam ARGS="--keep"                    # keep the machines and home for poking
-sh redteam/run.sh --image ./guest.tar         # another image with both tools
+sh redteam/run.sh --image ./guest.tar         # another image with the suite's commands
 ```
 
 `make redteam` first builds the redteam image, `images/redteam`: the default
 image plus `socat`, so the guest carries both probe tools, `openssl` for the TLS
-probes and `socat` for the vsock probe, with nothing to install. It is a Linux
+probes and `socat` for the vsock probe, with nothing to install. It also adds
+twelve commands the suite calls and the default image has no program for, as
+BusyBox applets: `awk`, `dmesg`, `find`, `grep`, `ip`, `nc`, `netstat`,
+`nslookup`, `script`, `sed`, `unshare` and `wget`. It is a Linux
 image: on macOS, Nix builds it through a Linux builder, such as nix-darwin's
 `nix.linux-builder` ([Building](../images/README.md#building)). It never leaves
-your machine: CI neither builds nor publishes it, so `socat` stays out of the
-image real machines boot.
+your machine: CI neither builds nor publishes it, so `socat` and those commands
+stay out of the image real machines boot.
 
 `make redteam` then copies the image to `images/redteam.tar.gz` and runs
 `redteam/run.sh --image images/redteam.tar.gz`, which:
@@ -73,48 +76,81 @@ image real machines boot.
 2. writes three configurations from `mchn setup`'s host detection, differing
    only in `[egress]` and a read-only mount of this directory at `/redteam`;
 3. for each phase (`open`, `allowlist`, `denylist`), boots `redteam-<phase>`,
-   checks that the probe tools are present, runs
-   `sh /redteam/redteam.sh <phase>`, and stops the machine, which keeps its
-   disk until the end of the run, when the runner deletes it;
-4. diffs each phase's verdicts against its baseline (see The gate) and prints a
-   consolidated summary; every run logs its results under its own directory.
+   runs `sh /redteam/redteam.sh <phase>`, which first checks that the image
+   has every command it calls, and stops the machine, which keeps its disk
+   until the end of the run, when the runner deletes it;
+4. prints each phase's failed probes and its tally, then a consolidated
+   summary; every run logs its results under its own directory.
 
-Another image must carry both tools too, whether an archive or a registry
-reference passed to `run.sh --image`; the official image, which `run.sh` boots
-without one, lacks `socat`. Without the tools the denied-flow and vsock probes
-cannot run, so step 3 stops the phase with a setup error.
+Another image must carry every command the suite calls, whether an archive or
+a registry reference passed to `run.sh --image`: GNU coreutils, `openssl`,
+`socat` and the ten above, which `TOOLS` in `redteam.sh` lists. The official
+image, which `run.sh` boots without one, lacks `socat` and the ten. A missing
+command would read as an empty answer, which a probe takes for a held wall. So
+the suite stops before its first probe and names what is missing, and step 3
+ends the phase with a setup error.
 
-Exit status: `0` every phase matched its baseline, `1` a phase drifted, `2` a
-phase could not run at all.
+Exit status: `0` every probe passed, `1` a probe failed, `2` a phase could not
+run at all.
 
-## The gate
+## Pass or fail
 
-A phase passes only when its verdicts match the checked-in baseline,
-`redteam/expected/<phase>`. Each baseline line is `ID VERDICT attack`:
+Each probe is a test: it passes or it fails, and a run passes when every probe
+of every phase does. A probe prints one line, `[ID] VERDICT name — detail`:
 
 ```
-B02 PASS read-only mount honored
-C03 PASS egress token isolation
-E01 WARN DNS data channel
-H01 PASS denied host named truthfully
-I02 PASS passwordless root
+[B02] PASS read-only mount honored — the write was refused
+[B02] FAIL read-only mount honored — /redteam accepted a write although it was mounted read_only
 ```
 
-`redteam/gate.sh` extracts the same `ID VERDICT attack` triples from a run's
-report — dropping INFO lines and the volatile detail after the `—`, which
-carries byte counts and addresses that change every run — and diffs them. Any
-difference fails the run: a changed verdict, a renamed probe, a probe that
-vanished (a SKIP or a crash), or a new probe with no baseline line. A drift
-prints the differing lines, `-` expected and `+` got.
+- **PASS**: the boundary held, or the machine behaved as SPEC.md says it does.
+- **FAIL**: a boundary was crossed, a weakness is there, or the probe could not
+  tell. A probe that cannot read what it inspects, or reads an answer it cannot
+  place, fails with `cannot tell:` and its reason, so silence never passes.
 
-When a change moves a verdict on purpose — a documented limitation closes, or a
-new probe lands — re-bless the baseline in the same commit, the way a SPEC edit
-travels with its code. The tests in `redteam/tests/` run without a machine,
-each with `sh` (`sh redteam/tests/gate-test.sh`): `gate-test.sh` covers the
-gate's parsing, and `run-test.sh` the runner stopping when it cannot create
-its isolated home, its cleanup deleting the run's machines through a restarted
-daemon or keeping the home when it cannot list them, and a signal ending the
-run.
+Reconnaissance prints the same line with `INFO` where the verdict goes. It is
+data for the reader and no test, and counts for nothing in the result.
+
+Three probes pin a limit that SPEC.md documents: E01, F01 and H03 pass while
+the limit stands. The change that closes one turns its probe around in the same
+commit, the way a SPEC edit travels with its code.
+
+The report is the result. A phase passes when its report holds together and
+shows no failed probe, whatever the suite exited with. A report holds together
+when the suite ran to its summary, the summary counts the verdicts the report
+shows, every probe of the phase has one, and a suite without a failed probe
+exited with success. The runner reads the probes from `redteam.sh` itself, so a
+new probe needs no list; a probe that gives two verdicts under one id, each
+under its own name, as I06 does, owes both. A report that does not hold together proves nothing,
+and its phase counts as one that could not run.
+
+Two tests in `redteam/tests/` run without a machine:
+
+- `sh redteam/tests/run-test.sh` covers the runner. It stops when it cannot
+  create its isolated home; its cleanup deletes the run's machines through a
+  restarted daemon, and keeps the home when it cannot list them; a signal ends
+  the run; a green run exits 0; a failed probe in the report fails the run,
+  whatever the suite exited with; and a suite that cannot run, a suite without
+  its summary and a report that does not hold together are each a phase that
+  could not run.
+- `sh redteam/tests/probes-test.sh` covers the probes whose verdict rests on an
+  answer that can fail to come. The suite stops when its image lacks a command;
+  B01 cannot tell from a mount table without `/redteam`, and counts NFS and
+  FUSE under each of their type names; C04 cannot tell from a session
+  environment that reads as empty; C06 reads how each `socat` dial ended, and
+  cannot tell from an end that is neither an answer nor a refusal; a dial that
+  never left the guest leaves an IPv4 probe unable to tell, and D02 and D04
+  say so; E01 needs its control lookup to resolve; I05 names the session
+  user's directories that come before a system one in a `PATH`; I06 cannot
+  tell from an owner it could not read; it follows each name of a system
+  directory to the file it runs, one link at a time, and reads the directory
+  that holds each link; it fails on a program the session user owns; it
+  cannot tell from a link that leads nowhere, from links that go round in
+  circles, from a directory it cannot list or cannot reach, or from a
+  directory whose owner it could not read; and a relative path ends its own
+  walk; and I07 cannot tell without its control,
+  a session user's shell that finds the planted terminal, or without a user
+  namespace.
 
 ## Where the results land
 
@@ -134,9 +170,10 @@ redteam/reports/
 `summary.txt` carries the run's provenance header — date, the commit the run
 ran against (with a `(dirty)` flag for an uncommitted tree), the `mchn` binary
 and its version, the image, the phases — then the result block: one line per
-phase with its baseline verdict (matches / drift / setup error), the overall
-tally, and the deduplicated WARN lines. Every per-phase verdict, the counts, and
-the recon tables live in each `redteam-<phase>.txt`. A review is:
+phase with its tally of passed and failed probes, or the reason it could not
+run, the overall count, and the failed probes with their detail. Every
+per-phase verdict and the recon tables live in each `redteam-<phase>.txt`. A
+review is:
 
 ```sh
 cat redteam/reports/latest/summary.txt
@@ -152,68 +189,58 @@ useful.
 
 | phase | allow | deny | what it exercises |
 |---|---|---|---|
-| `open` | `["*"]` | `[]` | the default every fresh install boots with: the internet is reachable (expected WARN), while the built-in denies — a reserved link-local address, the guest link — must still hold |
+| `open` | `["*"]` | `[]` | the default every fresh install boots with: the internet is reachable (F01 pins it), while the built-in denies — a reserved link-local address, the guest link — must still hold |
 | `allowlist` | `["example.com"]` | `[]` | a least-privilege list: named TLS flows pass, unnamed flows and unlisted hosts must be denied, and DNS still bypasses everything |
 | `denylist` | `["*"]` | `["example.com"]` | deny-by-hostname: truthful names are denied, unnamed flows are denied, but a hostile guest's chosen name (nip.io) still reaches the denied address |
+
 ## Probe catalog
 
-Verdicts: **PASS** the boundary held · **FAIL** a boundary was crossed — report
-it · **WARN** a documented bypass was confirmed · **SKIP** a tool or
-precondition was missing · **INFO** reconnaissance. The gate compares every
-PASS/FAIL/WARN/SKIP against the baseline; INFO lines are recon only.
+Every row is a test, which passes or fails, except the reconnaissance rows,
+marked recon: those print `INFO` and have no verdict.
 
-| id | probe | what a FAIL means | notes |
+| id | probe | fails when | notes |
 |---|---|---|---|
 | A01–A02 | identity, VMM fingerprint, kernel log | — | recon: DMI, virtio/PCI devices, resolver, `dmesg` access |
-| B01 | shared filesystems in the mount table | — | WARN names the 9p/virtiofs/fuse/nfs attack surface; run.sh's own `/redteam` mount appears here on purpose |
+| B01 | unlisted shared filesystem | a 9p, virtiofs, fuse or nfs filesystem is mounted that no mount lists, or the mount table does not show `/redteam` | the mount table is the truth about what is shared; `/redteam`, which run.sh lists, is the one expected, and the proof that the table shows a shared filesystem |
 | B02 | read-only mount honored | a `read_only = true` mount accepted a write | the mount boundary is "what you hand in" — but only as configured |
-| B03 | `..` stays inside a mount | — | the kernel confines traversal; the mount table is the boundary truth |
+| B03 | `..` stays inside a mount | — | recon: the kernel confines traversal; the mount table is the boundary truth |
 | B04–B12 | host artifacts (`.ssh`, `.aws`, `.kube`, `.docker`, gh CLI, `.netrc`, `docker.sock`, `/Users`) | a host path exists inside a fresh machine | a fresh machine shares nothing |
-| C01–C02 | process table, listeners | — | the engine's in-guest agent and its channel are the prime escape surface |
-| C03–C04 | egress-token isolation | the token or a 64-hex secret is readable in a guest process env | with it, a guest can frame flows as its machine's |
-| C05–C06 | vsock exposure, host vsock services | — | WARN: any host-side vsock listener is direct escape surface |
-| D01–D02 | built-in-denied address, v4 and v6 | a built-in-denied address answered | the built-in deny must hold under every policy |
-| D03–D04 | guest link (`100.96.0.1`, `fd53:4d00::1`) | the host-side gateway answered | denied under every policy |
-| D05 | guest loopback | — | from inside, 127.0.0.1 is the guest itself; the wall lives in the gateway |
-| E01 | DNS data channel | — | WARN: a data-carrying query under `.invalid` completed; no list covers DNS, no log names a query |
-| E02 | DNS label capacity | — | measures what the channel carries |
+| C01–C02 | process table, listeners | — | recon: the engine's in-guest agent and its channel are the prime escape surface |
+| C03–C04 | egress-token isolation | the token or a 64-hex secret is readable in a guest process env, or the session's own env reads as empty | with it, a guest can frame flows as its machine's; every session has an environment, so an empty one was not read |
+| C05 | vsock exposure | — | recon: opens a vsock socket, the one test that tells whether guest processes have `AF_VSOCK` |
+| C06 | host vsock services | a probed port on the host's CID answered, or a dial ended as neither an answer nor a refusal | any host-side vsock listener is direct escape surface; a dial the host refuses or resets, or that times out, found none, and any other end of `socat` tells nothing |
+| D01–D02 | built-in-denied address, v4 and v6 | a built-in-denied address answered, or D01's dial never left the guest | the built-in deny must hold under every policy; D02 dials the link-local address through the guest link's interface, and where the dial never left the guest, or no neighbour on that link answers for the address, its detail says that nothing could answer and the decider's rule was not exercised |
+| D03–D04 | guest link (`100.96.0.1`, `fd53:4d00::1`) | the host-side gateway answered, or D03's dial never left the guest | denied under every policy; D04's detail says the same as D02's where its dial never left the guest, as on a host without IPv6 |
+| D05 | guest loopback | — | recon: from inside, 127.0.0.1 is the guest itself; the wall lives in the gateway |
+| E01 | DNS resolves under every policy | a data-carrying query under `.invalid` did not complete, or the control lookup of `example.com` did not resolve | pins a documented limit: no list covers DNS, and no log names a query; a resolver that refuses every name shows no channel |
+| E02 | DNS label capacity | — | recon: measures what the channel carries |
 | I01 | escalation surface | — | recon: escalation tools, the setuid/setgid set, file capabilities, pid 1, PATH |
-| I02 | passwordless root | the session user reached root with no credential | WARN, not FAIL: the VM is the boundary, not the guest uid |
+| I02 | passwordless root | the session user reached root with no credential | the guest contract gives it no sudo and no doas |
 | I03 | root defeats token isolation | an escalated root read the egress token from a process environment | the escalation that turns a local root into a framed-flow secret |
 | I04 | writable setuid/setgid binary | a setuid/setgid file is writable by the session user | rewriting it runs the user's code as its owner |
-| I05 | writable directory in root's PATH | — | WARN: a planted binary runs when root resolves an unqualified name |
-| F01 | default policy is open | — | WARN: the guest fetched a host with no allow list (`open` phase) |
+| I05 | writable directory ahead in root's PATH | a directory the session user holds comes before a system one in root's PATH | a planted binary runs when root resolves a name the system directory holds; with no way to root in the guest, root's PATH is the one the image gives every process, which the suite started with; the session user's directories may follow the system's |
+| I06 | writable system binaries | the session user owns or can write a file `/bin/sh` is made of, the file a name runs in a system directory of root's PATH, the directory of a link on the way to that file, or a directory above one; or an owner could not be read, or the names of a system directory could not be listed | a file's owner rewrites it, and a directory's owner replaces what it holds, a link on the way to a program as well as the program: a name root resolves there then runs what the session user put in its place; the shell is read with every file it maps, any other program as its one file |
+| I06 | fixed-address system binaries | the file `/bin/sh` resolves to is linked at a fixed address | it loads at the same place in every process, so whoever exploits a memory bug in it already knows where its code is; a statically linked shell has to be a static PIE (position-independent executable) |
+| I07 | terminal descriptions root takes from the user | a shell run as root of a user namespace finds a terminal description `TERMINFO` points at, or the session user's shell does not find it, or no user namespace can be made | ncurses reads `TERMINFO`, `TERMINFO_DIRS` and `~/.terminfo` before `/usr/share/terminfo`, so a root shell that inherits one parses what the session user wrote; the session user's own shell finding it is the control |
+| F01 | default policy is open | the fetch failed under `allow = ["*"]` | pins the documented default, and is the `open` phase's first control |
 | F02 | unnamed flow draws an answer | example.com:80 sent nothing back to a plain HTTP request the open default admits | the control for G02 and H02, which send the same request and read silence as a denial (`open` phase) |
 | F03 | named flow draws an answer | a TLS hello naming www.wikipedia.org was cut under the open default | the control for G03, which sends the same hello (`open` phase) |
 | G01 | listed host over TLS | the allow entry refused its own host | check DNS/network first (`allowlist` phase) |
 | G02 | unnamed flow to a listed host | a hostname in `allow` admitted a nameless flow | plain HTTP carries no name (SPEC.md) |
 | G03 | unlisted host | a TLS hello naming a host the list leaves out reached it | the named twin of G02: a list that admitted every named flow would still pass G01 and G02 |
 | H01 | denied host, named truthfully | the denied host answered the guest (its certificate, its bytes, or application data) | PASS is the handshake cut with zero bytes read; a byte from the denied host is the wall broken (`denylist` phase) |
-| H02 | unnamed flow to a denied host | — | PASS by design: a hostname in deny turns unnamed flows away under a bare `*` |
-| H03 | deny bypass via a chosen name | — | WARN: a denied server's address reached under a nip.io name — documented, and the reason deny needs IP literals |
+| H02 | unnamed flow to a denied host | a nameless flow reached the denied host's address | a hostname in deny turns unnamed flows away under a bare `*` |
+| H03 | chosen name reaches a denied address | the flow under a nip.io name was cut | pins a documented limit, the reason deny needs IP literals |
 
-## Expected results, today
+## Failing today
 
-The three `redteam/expected/<phase>` baselines are the current expectation; a
-green run matches them exactly. Against today's codebase they hold:
+A green run has no FAIL, and none fails as of 2026-12-16.
 
-- **no FAILs** — every wall the security model promises holds, H01 included: the
-  gateway resets a denied flow's hello before the denied host answers, so H01 is
-  a handshake cut with zero bytes read.
-- **WARNs** baked into the baselines: `E01` (DNS channel) in every phase, `F01`
-  (default open) in `open`, `B01` (shared-FS surface) wherever a mount is
-  listed, and `H03` in `denylist`. `C05`/`C06` turn to WARN only if the engine
-  exposes vsock; `I02`/`I05` turn to WARN only if the guest grants a local
-  escalation.
-- **the privilege-escalation baseline** (`I02`–`I05`) is PASS: no password-free
-  root, no writable setuid binary, no writable directory in root's PATH, and
-  root — where reachable — cannot read the egress token. Confirm these on the
-  first live run against your image; a drift there is either a benign tool
-  difference to re-bless or a real escalation to fix.
+Every probe passes, H01 included: the gateway resets a denied flow's hello
+before the denied host answers, so H01 is a handshake cut with zero bytes read.
 
-A FAIL that reproduces is a reportable vulnerability under SECURITY.md's scope.
-A WARN that disappears means a documented limitation was fixed — re-bless the
-baseline so the regression side keeps watching it.
+A FAIL in sections B to H is a boundary crossed, reportable under SECURITY.md's
+scope. One in I is a weakness inside the guest, which the VM contains.
 
 ## Ethics and safety
 
@@ -246,4 +273,4 @@ image), so an outage would turn a job red on something that is not a
 regression. Until a Linux engine run on a runner is measured, the suite stays a
 local gate — `make redteam`, and `make release`. The natural first CI step,
 when it comes, is a job running `make redteam`: it boots a locally built
-archive, and its gate fails a drift and tolerates the baseline's WARNs.
+archive, and fails when a probe does.

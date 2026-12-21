@@ -49,7 +49,28 @@ None.
 
 - The guest contract: the `moonmchn` user (uid 1000, no password), its home as `WORKDIR`,
   `/tmp`.
-- BusyBox with its full set of applets in `/bin`, and `/usr/bin/env`.
+- A system that is root's: GNU coreutils and bash, which is also `sh`, in `/bin`,
+  `/usr/bin/env`, and Nix's configuration and the CA bundle in `/etc`. Each is a file of the
+  image's own, with no link into the store, so the session user replaces none of them.
+- The two programs in `/bin`, `coreutils` and `bash`, are statically linked and position
+  independent: each is one file that loads nothing from the store, at a different address in
+  each process.
+- Line editing in the shell: bash carries readline, linked with an ncurses that reads terminal
+  descriptions from `/usr/share/terminfo`, a directory of root's. For root it reads nowhere
+  else; the session user may add terminals of its own through `TERMINFO`, `TERMINFO_DIRS` or
+  `~/.terminfo`, which ncurses reads first. `/usr/share/terminfo` holds `xterm`,
+  `xterm-256color`, `screen`, `screen-256color`, `tmux`, `tmux-256color`, `vt100`, `vt220`,
+  `linux` and `dumb`; under a `TERM` it lacks, lines still edit, redrawn as on a dumb terminal.
+- Beyond coreutils, the shell, Nix and OpenSSL the image ships no command: `grep`, `sed`,
+  `awk`, `find`, `tar`, an editor or a network tool is one `nix profile add` away.
+- A `PATH` that starts at `/bin` for every process, root's included: a name `/bin` holds
+  resolves to root's file, whoever asks. The session user's two directories follow: its own
+  profile, and Nix's default profile, `/nix/var/nix/profiles/default`, where Nix and OpenSSL
+  live. `mchn exec` gets that `PATH`. A login shell, which `mchn shell` opens, reads
+  `/etc/profile`, which puts those two directories first for `moonmchn`: there a package it
+  installs wins by name, even over a command of `/bin`. For root too, a name `/bin` lacks,
+  `nix` and `openssl` among them, resolves in those two directories: a root process sets
+  `PATH=/bin`.
 - Single-user Nix owned by `moonmchn`, with `nix-command` and `flakes` on, and `nixpkgs`
   pinned to the image's own revision. A one-off install inside a machine:
 
@@ -98,8 +119,10 @@ image; no person does.
   stops no other.
 - **Smoke test** (`.github/scripts/images-smoke-test.sh`): the guest contract, the account
   files as regular files (the engine reads them from outside the guest's root), the store's
-  owner, a one-off `nix profile add nixpkgs#hello`, and no layer entry whose path starts with
-  `/` (the engine skips those when it pulls from a registry).
+  owner, a system that is root's with no link into the store, whose programs name no store
+  path and are position independent, the `PATH` of the config and of a login shell, a one-off
+  `nix profile add nixpkgs#hello`, and no layer entry whose path starts with `/` (the engine
+  skips those when it pulls from a registry).
 - **Unchanged images stay put:** an image whose platforms' configs equal those the moving tag
   holds is not republished, so the bump republishes only what moved.
 - **Order:** each platform's manifest is pushed under `<tag>-<arch>`, a manifest list joins them
