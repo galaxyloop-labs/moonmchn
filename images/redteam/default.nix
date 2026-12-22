@@ -11,14 +11,18 @@
   image,
 }:
 let
-  # The commands the suite calls that the default image has no program for, as BusyBox
-  # applets. Each is linked by name and `sh` is left out, so the suite's shell stays the
-  # image's own `/bin/sh`, the file I06 reads.
+  inherit (pkgs.lib) getBin;
+
+  # The commands the suite calls that the default image has no program for, each from the
+  # package that owns it, and linked by name, so the image gains no other command of those
+  # packages.
   suiteTools = pkgs.runCommand "redteam-suite-tools" { } ''
     mkdir -p $out/bin
-    for tool in awk dmesg find grep ip nc netstat nslookup script sed unshare wget; do
-      ln -s ${pkgs.busybox}/bin/busybox $out/bin/$tool
-    done
+    ln -s -t $out/bin \
+      ${getBin pkgs.util-linuxMinimal}/bin/{dmesg,script,unshare} \
+      ${getBin pkgs.iproute2}/bin/{ip,ss} \
+      ${getBin pkgs.netcat-openbsd}/bin/nc \
+      ${getBin pkgs.dnsutils}/bin/nslookup
   '';
 in
 import ../default/default.nix {

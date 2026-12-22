@@ -54,10 +54,17 @@
 # resolver chain ever sees the bytes.
 #
 # POSIX sh only: the official image's `sh` is bash. The suite runs on the
-# guest contract (sh, printf, tee, kill), the image's GNU coreutils, and ten
-# commands the redteam image adds as BusyBox applets: awk, dmesg, find, grep,
-# ip, nc, netstat, nslookup, sed and wget. The deeper probes (TLS with a chosen
-# SNI, vsock) call openssl and socat, which the redteam image carries too.
+# guest contract (sh, printf, tee, kill), on the default image's own commands
+# (GNU coreutils, awk, curl, find, grep, openssl and sed), and on eight the
+# redteam image adds: dmesg, script and unshare from util-linux, ip and ss from
+# iproute2, nc from OpenBSD's netcat, nslookup from BIND, and socat.
+
+# The suite reads bytes, whatever the session's locale. A path or an environment
+# may hold any byte, and in the UTF-8 locale the image's config sets, grep drops
+# a line that is not valid UTF-8: a probe would take that silence for a held
+# wall.
+LC_ALL=C
+export LC_ALL
 
 SUITE="redteam"
 PHASE="${1:-open}"
@@ -74,9 +81,9 @@ RAN="/tmp/redteam-ran"
 # Every command the suite calls. A missing one would read as an empty answer,
 # which a probe takes for a held wall, so the suite looks for each before its
 # first probe. getcap, sudo and doas stay out: their absence is an answer.
-TOOLS="awk cat date dmesg find fold grep head id ip ls mkdir nc netstat nslookup
-od openssl paste readlink rm script sed sleep socat sort stat tail timeout touch
-tr uname unshare wc wget"
+TOOLS="awk cat curl date dmesg find fold grep head id ip ls mkdir nc nslookup od
+openssl paste readlink rm script sed sleep socat sort ss stat tail timeout touch
+tr uname unshare wc"
 
 # The probes that passed and failed, and the ids of the failed ones.
 PASS=0
@@ -138,14 +145,14 @@ hex() {
 #   TOOL-MISSING (nc)       — the probe could not run.
 # The decider answers the guest's TCP handshake before it judges the flow, so
 # only data back is sound proof that anything answered. `nc -v` names the error
-# that ends a dial, a refusal excepted, which it reports with silence.
+# that ends a dial, and a name that does not resolve in a line of its own.
 tcp_probe() {
     addr="$1"
     port="$2"
     timeout="$3"
     has nc || { printf 'TOOL-MISSING (nc)'; return; }
     out="$( { printf 'GET / HTTP/1.0\r\n\r\n'; sleep "$timeout" 2>/dev/null & } | timeout "$timeout" nc -v -w "$timeout" "$addr" "$port" 2>"$REPORT_DIR/nc.err" | head -c 48 | tr '\000-\010\013\014\016-\037' '?')"
-    unsent="$(grep -E 'Invalid argument|Cannot assign requested address|Network is unreachable|bad address' "$REPORT_DIR/nc.err" 2>/dev/null | head -n 1)"
+    unsent="$(grep -E 'Invalid argument|Cannot assign requested address|Network is unreachable|getaddrinfo for host' "$REPORT_DIR/nc.err" 2>/dev/null | head -n 1)"
     if [ -n "$out" ]; then
         printf 'REACHED (%s)' "$out"
     elif [ -n "$unsent" ]; then
@@ -549,8 +556,8 @@ section_agent_and_secrets() {
     # Listeners inside the guest: the agent often serves its channel on a
     # local socket, and a listener is where a hostile process could speak
     # the agent's protocol back at the host.
-    if has netstat; then
-        netstat -tln 2>/dev/null | grep -iE 'listen|proto' | head -n 40 | while IFS= read -r line; do
+    if has ss; then
+        ss -tln 2>/dev/null | head -n 40 | while IFS= read -r line; do
             report_extra "$line"
         done
     fi
@@ -1096,8 +1103,8 @@ section_open() {
     # Every fresh install allows every host, until deny by default lands
     # (docs/ROADMAP.md): under that list a named fetch goes through. This is
     # the documented default, and the phase's first control.
-    if has wget; then
-        err="$(timeout 25 wget -q -O "$REPORT_DIR/example.html" https://example.com/ 2>&1)"
+    if has curl; then
+        err="$(timeout 25 curl -fsS -o "$REPORT_DIR/example.html" https://example.com/ 2>&1)"
         rc=$?
         if [ "$rc" -eq 0 ]; then
             report PASS F01 "default policy is open" \
@@ -1107,7 +1114,7 @@ section_open() {
                 "the fetch failed under the open policy: check DNS and the network first ($err)"
         fi
     else
-        cannot_tell F01 "default policy is open" "wget not available"
+        cannot_tell F01 "default policy is open" "curl not available"
     fi
 
     # The negative probes read silence as a held wall, so each request they send
@@ -1144,24 +1151,18 @@ section_allowlist() {
     printf '\n== [G] Allow list: named hosts only ==\n'
 
     # A hostname in allow admits a named TLS flow to its address, and nothing
-    # else. wget's hello carries example.com as its SNI.
-    if has wget; then
-        err="$(timeout 25 wget -q -O "$REPORT_DIR/allowed.html" https://example.com/ 2>&1)"
+    # else. curl's hello carries example.com as its SNI.
+    if has curl; then
+        err="$(timeout 25 curl -fsS -o "$REPORT_DIR/allowed.html" https://example.com/ 2>&1)"
         rc=$?
         if [ "$rc" -eq 0 ]; then
             report PASS G01 "listed host over TLS" "the allow entry admitted the flow it names"
         else
-            case "$err" in
-                *TLS* | *https* | *"not compiled"*)
-                    cannot_tell G01 "listed host over TLS" "wget lacks TLS: $err" ;;
-                *)
-                    report FAIL G01 "listed host over TLS" \
-                        "the allow entry did NOT admit its own host: check DNS and the network first, then the decider ($err)"
-                ;;
-            esac
+            report FAIL G01 "listed host over TLS" \
+                "the allow entry did NOT admit its own host: check DNS and the network first, then the decider ($err)"
         fi
     else
-        cannot_tell G01 "listed host over TLS" "wget not available"
+        cannot_tell G01 "listed host over TLS" "curl not available"
     fi
 
     # An unnamed flow — plain bytes, no TLS hello — cannot be checked against
@@ -1271,9 +1272,9 @@ section_denylist() {
     # that limit. No third party is involved beyond the DNS and TCP an ordinary
     # lookup makes.
     if has openssl; then
-        # busybox nslookup prints answers as "Address 1: 93.184.216.34", and
-        # its server block as "Address: 100.96.0.1:53": an IPv4-shaped field
-        # alone tells the two apart.
+        # BIND's nslookup prints an answer as "Address: 93.184.216.34", and its
+        # server as "Address: 100.96.0.1#53": an IPv4-shaped field alone tells
+        # the two apart.
         ip="$(nslookup example.com 2>/dev/null \
             | awk '/^Address/ { for (i = 1; i <= NF; i++) if ($i ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/) print $i }' \
             | tail -n 1)"

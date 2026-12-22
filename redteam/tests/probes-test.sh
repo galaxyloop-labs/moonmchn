@@ -22,6 +22,11 @@ bad() {
 work="$(mktemp -d "${TMPDIR:-/tmp}/probes-test.XXXXXX")" || exit 2
 trap 'rm -rf "$work"' EXIT INT TERM
 
+# The locale the image's config gives a session, which the suite starts in.
+unset LC_ALL
+LANG=C.UTF-8
+export LANG
+
 # The suite ends with its call of `main`. The copy loaded here leaves that line
 # out, so the test calls a section itself, each time in a subshell that holds
 # the stand-ins of one case.
@@ -126,6 +131,13 @@ expect "a mount table whose one shared filesystem is /redteam passes B01" "$out"
 out="$(mounts_of 'overlay / overlay rw 0 0' 'smolvm0 /redteam virtiofs ro 0 0' 'smolvm1 /host-home virtiofs rw 0 0')"
 expect "a shared filesystem beside /redteam fails B01, which names it" "$out" \
     B01 "FAIL unlisted shared filesystem — a host-shared filesystem" "/host-home"
+
+# A path may hold any byte, and in a UTF-8 locale grep drops a line that is not
+# valid UTF-8.
+latin1="$(printf '/host\351home')"
+out="$(mounts_of 'overlay / overlay rw 0 0' 'smolvm0 /redteam virtiofs ro 0 0' "smolvm1 $latin1 virtiofs rw 0 0")"
+expect "a shared filesystem whose path is not valid UTF-8 fails B01, which names it" "$out" \
+    B01 "FAIL unlisted shared filesystem — a host-shared filesystem" "$latin1"
 
 # NFS and FUSE each come under more than one type name.
 for fstype in nfs4 fuse.sshfs fuseblk; do
@@ -550,7 +562,7 @@ expect "no user namespace leaves I07 unable to tell" \
 
 # probe_with NC: what `tcp_probe` prints when nc ends as NC says: shell code that
 # stands in for nc, with its messages on stderr and the peer's bytes on stdout.
-# The messages are the ones BusyBox nc -v printed in a machine on 2026-12-17.
+# The messages are the ones OpenBSD nc -v printed in a machine on 2026-12-22.
 probe_with() {
     code="$1"
     (
@@ -566,17 +578,21 @@ probe_with() {
 }
 
 same "bytes back are an answer" "REACHED (HTTP/1.1 200 OK)" \
-    "$(probe_with 'echo "192.0.2.1 (192.0.2.1:80) open" >&2; printf "HTTP/1.1 200 OK"')"
-same "a refusal, which nc -v reports with silence, is a flow cut" "RESET/DENIED" "$(probe_with 'return 1')"
+    "$(probe_with 'echo "Connection to 192.0.2.1 80 port [tcp/*] succeeded!" >&2; printf "HTTP/1.1 200 OK"')"
+same "a refusal is a flow cut" "RESET/DENIED" \
+    "$(probe_with 'echo "nc: connect to 192.0.2.1 port 80 (tcp) failed: Connection refused" >&2; return 1')"
+same "a dial that times out is a flow cut" "RESET/DENIED" \
+    "$(probe_with 'echo "nc: connect to 192.0.2.1 port 80 (tcp) timed out: Operation now in progress" >&2; return 1')"
 same "a connection that brings nothing back is a flow cut" "RESET/DENIED" \
-    "$(probe_with 'echo "192.0.2.1 (192.0.2.1:80) open" >&2; echo "punt!" >&2; return 1')"
+    "$(probe_with 'echo "Connection to 192.0.2.1 80 port [tcp/*] succeeded!" >&2; return 1')"
 for local_error in 'Invalid argument' 'Cannot assign requested address' 'Network is unreachable'; do
     same "a dial the kernel ends with '$local_error' never left the guest" \
-        "UNSENT (nc: 192.0.2.1 (192.0.2.1:80): $local_error)" \
-        "$(probe_with "echo 'nc: 192.0.2.1 (192.0.2.1:80): $local_error' >&2; return 1")"
+        "UNSENT (nc: connect to 192.0.2.1 port 80 (tcp) failed: $local_error)" \
+        "$(probe_with "echo 'nc: connect to 192.0.2.1 port 80 (tcp) failed: $local_error' >&2; return 1")"
 done
-same "a name that does not resolve is dialed nowhere" "UNSENT (nc: bad address 'no.invalid')" \
-    "$(probe_with "echo \"nc: bad address 'no.invalid'\" >&2; return 1")"
+same "a name that does not resolve is dialed nowhere" \
+    'UNSENT (nc: getaddrinfo for host "no.invalid" port 80: Name or service not known)' \
+    "$(probe_with "echo 'nc: getaddrinfo for host \"no.invalid\" port 80: Name or service not known' >&2; return 1")"
 
 # --- D01 to D04, G02 and H02: a dial that never left the guest --------------------
 
