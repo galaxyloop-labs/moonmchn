@@ -1,13 +1,43 @@
 # Moon MCHN Changelog
 
+## v0.5.0 - 2026-12-22
+
+### Features
+
+- Ship common tools and a login environment in the default image [#25](https://github.com/galaxyloop-labs/moonmchn/pull/25) (@jodosha)
+
+### Bug Fixes
+
+- **BREAKING** Give root a PATH of /bin alone in the default image, and ship pkg-config [#24](https://github.com/galaxyloop-labs/moonmchn/pull/24) (@jodosha)
+
+  `mchn exec` runs its command through a login shell, as `mchn shell` already did:
+  `sh -l -c 'exec "$@"' sh <command…>`. The image's `/etc/profile` and the user's `~/.profile` run
+  first, and the `PATH` they leave is the command's. On the default image, a package installed with
+  Nix runs in place of a `/bin` command of the same name under `mchn exec` too. On an image whose
+  `/etc/profile` assigns `PATH`, such as `golang:alpine` or `debian:stable-slim`, a directory the
+  image added through `ENV` leaves `PATH`. In the default image, root and pid 1 get `PATH=/bin`
+  alone and no `PKG_CONFIG_PATH`, which `/etc/profile` sets for the session user. A machine created
+  before keeps its image, and root's old `PATH` and `PKG_CONFIG_PATH`, until `mchn delete`.
+
+  1. Install before starting a machine from the new default image:
+     `cargo install moonmchn-cli --locked`. An older `mchn exec` finds neither `nix` nor an
+     installed package there, and has no `PKG_CONFIG_PATH`.
+  2. Where an image's profile drops a directory, call the program by its full path:
+     `mchn exec x -- /usr/local/go/bin/go version`.
+  3. To give an existing machine root's new `PATH` and the session user's `PKG_CONFIG_PATH`:
+     `mchn delete x`, then `mchn start x`.
+
 ## v0.4.0 - 2026-12-21
 
 ### Features
 
 - **BREAKING** Durable machines [#12](https://github.com/galaxyloop-labs/moonmchn/pull/12) (@jodosha)
 
-  Machines are durable: `mchn stop` keeps a machine, and a machine
-  keeps its image, until `mchn delete`. Use `mchn start NAME --ephemeral`, to create an ephemeral that is deleted with `mchn stop`.
+  Machines are durable: `mchn stop` keeps a machine's disk, and a machine
+  keeps its image, until `mchn delete`. A script that relied on `mchn stop x && mchn start x`
+  for a fresh machine passes `--ephemeral`, or runs `mchn delete x && mchn start x`. Mount
+  sources must be host directories. The daemon no longer reads the records of machines that
+  v0.3.1 or earlier started.
 
   1. Before installing, stop the daemon and every machine with the version installed now:
      `mchn daemon stop --force`. That version discards each machine's disk as it stops it.
@@ -23,9 +53,9 @@
 
   The default image ships GNU coreutils and bash in place of BusyBox. 312 commands
   leave `PATH`, among them `grep`, `sed`, `awk`, `find`, `xargs`, `tar`, `gzip`, `ps`, `less`, `vi`,
-  `wget` and `ping`. coreutils comes without ACL, extended attributes, GMP and `stdbuf`.
-  `nix` and `openssl` moved from `/bin` to `/nix/var/nix/profiles/default/bin`, which is on `PATH`,
-  and OpenSSL's headers and libraries from `/include` and `/lib` to `/nix/var/nix/profiles/default`.
+  `wget` and `ping`. coreutils comes without ACL, extended attributes, GMP and `stdbuf`. `nix` and
+  `openssl` moved from `/bin` to `/nix/var/nix/profiles/default/bin`, which is on `PATH`, and
+  OpenSSL's headers and libraries from `/include` and `/lib` to `/nix/var/nix/profiles/default`.
   `PATH` now starts at `/bin`: under `mchn exec`, a package installed with Nix no longer runs in
   place of a `/bin` command of the same name. Under `mchn shell` it still does.
 
@@ -44,6 +74,7 @@
 
 ### Chores
 
+- Release v0.4.0 (@jodosha)
 - **deps**: Bump the github-actions group with 3 updates [#23](https://github.com/galaxyloop-labs/moonmchn/pull/23) (@dependabot[bot])
 - **deps**: Bump the cargo group across 1 directory with 2 updates [#22](https://github.com/galaxyloop-labs/moonmchn/pull/22) (@dependabot[bot])
 - **deps**: Bump the cargo group across 1 directory with 4 updates [#20](https://github.com/galaxyloop-labs/moonmchn/pull/20) (@dependabot[bot])
