@@ -60,15 +60,22 @@ sh redteam/run.sh --image ./guest.tar         # another image with the suite's c
 ```
 
 `make redteam` first builds the redteam image, `images/redteam`: the default
-image plus `socat`, so the guest carries both probe tools, `openssl` for the TLS
-probes and `socat` for the vsock probe, with nothing to install. It also adds
-twelve commands the suite calls and the default image has no program for, as
-BusyBox applets: `awk`, `dmesg`, `find`, `grep`, `ip`, `nc`, `netstat`,
-`nslookup`, `script`, `sed`, `unshare` and `wget`. It is a Linux
-image: on macOS, Nix builds it through a Linux builder, such as nix-darwin's
-`nix.linux-builder` ([Building](../images/README.md#building)). It never leaves
-your machine: CI neither builds nor publishes it, so `socat` and those commands
-stay out of the image real machines boot.
+image plus `socat`, for the vsock probe, and seven commands the suite calls and
+the default image has no program for, so nothing is left to install in the
+guest:
+
+- `dmesg`, `script` and `unshare`, from util-linux;
+- `ip` and `ss`, from iproute2;
+- `nc`, from OpenBSD's netcat;
+- `nslookup`, from BIND.
+
+`awk`, `curl`, `find`, `grep`, `sed` and `openssl` are the default image's own,
+so the suite runs the tools a user has.
+
+It is a Linux image: on macOS, Nix builds it through a Linux builder, such as
+nix-darwin's `nix.linux-builder` ([Building](../images/README.md#building)). It
+never leaves your machine: CI neither builds nor publishes it, so `socat` and
+those seven stay out of the image real machines boot.
 
 `make redteam` then copies the image to `images/redteam.tar.gz` and runs
 `redteam/run.sh --image images/redteam.tar.gz`, which:
@@ -88,12 +95,12 @@ stay out of the image real machines boot.
    summary; every run logs its results under its own directory.
 
 Another image must carry every command the suite calls, whether an archive or
-a registry reference passed to `run.sh --image`: GNU coreutils, `openssl`,
-`socat` and the ten above, which `TOOLS` in `redteam.sh` lists. The official
-image, which `run.sh` boots without one, lacks `socat` and the ten. A missing
-command would read as an empty answer, which a probe takes for a held wall. So
-the suite stops before its first probe and names what is missing, and step 3
-ends the phase with a setup error.
+a registry reference passed to `run.sh --image`: GNU coreutils and the commands
+above, which `TOOLS` in `redteam.sh` lists. The official image, which `run.sh`
+boots without one, lacks `socat` and the seven. A missing command would read as
+an empty answer, which a probe takes for a held wall. So the suite stops before
+its first probe and names what is missing, and step 3 ends the phase with a
+setup error.
 
 Exit status: `0` every probe passed, `1` a probe failed, `2` a phase could not
 run at all.

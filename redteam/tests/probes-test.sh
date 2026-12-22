@@ -550,7 +550,7 @@ expect "no user namespace leaves I07 unable to tell" \
 
 # probe_with NC: what `tcp_probe` prints when nc ends as NC says: shell code that
 # stands in for nc, with its messages on stderr and the peer's bytes on stdout.
-# The messages are the ones BusyBox nc -v printed in a machine on 2026-12-17.
+# The messages are the ones OpenBSD nc -v printed in a machine on 2026-12-22.
 probe_with() {
     code="$1"
     (
@@ -566,17 +566,21 @@ probe_with() {
 }
 
 same "bytes back are an answer" "REACHED (HTTP/1.1 200 OK)" \
-    "$(probe_with 'echo "192.0.2.1 (192.0.2.1:80) open" >&2; printf "HTTP/1.1 200 OK"')"
-same "a refusal, which nc -v reports with silence, is a flow cut" "RESET/DENIED" "$(probe_with 'return 1')"
+    "$(probe_with 'echo "Connection to 192.0.2.1 80 port [tcp/*] succeeded!" >&2; printf "HTTP/1.1 200 OK"')"
+same "a refusal is a flow cut" "RESET/DENIED" \
+    "$(probe_with 'echo "nc: connect to 192.0.2.1 port 80 (tcp) failed: Connection refused" >&2; return 1')"
+same "a dial that times out is a flow cut" "RESET/DENIED" \
+    "$(probe_with 'echo "nc: connect to 192.0.2.1 port 80 (tcp) timed out: Operation now in progress" >&2; return 1')"
 same "a connection that brings nothing back is a flow cut" "RESET/DENIED" \
-    "$(probe_with 'echo "192.0.2.1 (192.0.2.1:80) open" >&2; echo "punt!" >&2; return 1')"
+    "$(probe_with 'echo "Connection to 192.0.2.1 80 port [tcp/*] succeeded!" >&2; return 1')"
 for local_error in 'Invalid argument' 'Cannot assign requested address' 'Network is unreachable'; do
     same "a dial the kernel ends with '$local_error' never left the guest" \
-        "UNSENT (nc: 192.0.2.1 (192.0.2.1:80): $local_error)" \
-        "$(probe_with "echo 'nc: 192.0.2.1 (192.0.2.1:80): $local_error' >&2; return 1")"
+        "UNSENT (nc: connect to 192.0.2.1 port 80 (tcp) failed: $local_error)" \
+        "$(probe_with "echo 'nc: connect to 192.0.2.1 port 80 (tcp) failed: $local_error' >&2; return 1")"
 done
-same "a name that does not resolve is dialed nowhere" "UNSENT (nc: bad address 'no.invalid')" \
-    "$(probe_with "echo \"nc: bad address 'no.invalid'\" >&2; return 1")"
+same "a name that does not resolve is dialed nowhere" \
+    'UNSENT (nc: getaddrinfo for host "no.invalid" port 80: Name or service not known)' \
+    "$(probe_with "echo 'nc: getaddrinfo for host \"no.invalid\" port 80: Name or service not known' >&2; return 1")"
 
 # --- D01 to D04, G02 and H02: a dial that never left the guest --------------------
 
