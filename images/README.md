@@ -84,8 +84,9 @@ None.
   ```
 
   It needs `github.com`, `codeload.github.com` and `cache.nixos.org` in `[egress] allow`,
-  which `mchn setup`'s `allow = ["*"]` covers. Under the smolmachines engine, `mchn stop`
-  discards the machine's disk, and the installs with it.
+  which `mchn setup`'s `allow = ["*"]` covers. An install lives on the machine's disk: it
+  survives `mchn stop`, and goes with `mchn delete`, or with the stop of a machine started
+  with `--ephemeral`.
 
 ## Building
 
