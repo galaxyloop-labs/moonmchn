@@ -184,11 +184,25 @@ let
     }
   );
 
-  # The packages the session user runs from the store it owns: Nix, openssl, pkg-config, and
-  # whatever an image built from this one stacks on top.
+  # The packages the session user runs from the store it owns: the tools scripts and installers
+  # assume, then Nix, openssl, pkg-config, and whatever an image built from this one stacks on
+  # top. Root's `PATH` names none of them.
   profile = pkgs.buildEnv {
     name = "moonmchn-default-profile";
     paths = [
+      pkgs.bzip2
+      pkgs.curl
+      pkgs.diffutils
+      pkgs.findutils
+      pkgs.gawk
+      pkgs.gnugrep
+      pkgs.gnused
+      pkgs.gnutar
+      pkgs.gzip
+      pkgs.less
+      pkgs.which
+      pkgs.xz
+
       pkgs.nix
       pkgs.openssl
       pkgs.openssl.dev

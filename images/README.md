@@ -61,9 +61,10 @@ None.
   `~/.terminfo`, which ncurses reads first. `/usr/share/terminfo` holds `xterm`,
   `xterm-256color`, `screen`, `screen-256color`, `tmux`, `tmux-256color`, `vt100`, `vt220`,
   `linux` and `dumb`; under a `TERM` it lacks, lines still edit, redrawn as on a dumb terminal.
-- Beyond coreutils, the shell, Nix, OpenSSL and `pkg-config` the image ships no command:
-  `grep`, `sed`, `awk`, `find`, `tar`, an editor or a network tool is one `nix profile add`
-  away.
+- The tools scripts and installers assume: `grep`, `sed`, `awk`, `find`, `xargs`, `diff`, `cmp`,
+  `tar`, `gzip`, `xz`, `bzip2`, `curl`, `less` and `which`. They are the session user's, in
+  Nix's default profile beside Nix, OpenSSL and `pkg-config`, so root's `PATH` has none of
+  them. Anything else, such as git, an editor or a compiler, is one `nix profile add` away.
 - A `PATH` of `/bin` alone for every process, root's included, so no root process resolves a
   name in a directory the session user holds. A login shell reads `/etc/profile`, which puts
   the session user's two directories first for any user but root: its own profile, and Nix's
@@ -126,11 +127,11 @@ image; no person does.
 - **Smoke test** (`.github/scripts/images-smoke-test.sh`): the guest contract, the account
   files as regular files (the engine reads them from outside the guest's root), the store's
   owner, a system that is root's with no link into the store, whose programs name no store
-  path and are position independent, the `PATH` of the config and of a login shell, a one-off
-  `nix profile add nixpkgs#hello`, a `PKG_CONFIG_PATH` that the config and root's login shell
-  lack and through which the image's `pkg-config` finds OpenSSL and two installed libraries,
-  and no layer entry whose path starts with `/` (the engine skips those when it pulls from a
-  registry).
+  path and are position independent, the `PATH` of the config and of a login shell, the default
+  profile's tools, a `curl` that verifies TLS, a one-off `nix profile add nixpkgs#hello`, a
+  `PKG_CONFIG_PATH` that the config and root's login shell lack and through which the image's
+  `pkg-config` finds OpenSSL and two installed libraries, and no layer entry whose path starts
+  with `/` (the engine skips those when it pulls from a registry).
 - **Unchanged images stay put:** an image whose platforms' configs equal those the moving tag
   holds is not republished, so the bump republishes only what moved.
 - **Order:** each platform's manifest is pushed under `<tag>-<arch>`, a manifest list joins them

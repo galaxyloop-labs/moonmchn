@@ -36,8 +36,8 @@ as_user() { docker run --rm "$image" "$@"; }
 as_root() { docker run --rm --user 0 "$image" "$@"; }
 config() { docker image inspect --format "$1" "$image"; }
 
-# The image ships GNU coreutils and a shell, with no grep, sed or find: a check that needs one
-# runs it here, on what the image prints.
+# Root's PATH, `/bin` alone, holds no grep, sed or find, and neither does moonmchn's outside a
+# login shell: a check that needs one runs it here, on what the image prints.
 
 # moonmchn's password field in the shadow file.
 shadow_password() { as_root cat /etc/shadow | grep '^moonmchn:' | cut -d: -f2; }
@@ -147,6 +147,13 @@ expect "a login shell leaves root without a PKG_CONFIG_PATH" \
 expect "the image's pkg-config finds its openssl and the libraries moonmchn installs" "found" \
   as_user sh -l -c 'exec "$@"' sh sh -c \
   "nix profile add nixpkgs#zlib.dev nixpkgs#libyaml.dev >/dev/null 2>&1 && pkg-config --print-errors --exists openssl zlib yaml-0.1 && echo found"
+# The commands the default profile adds, resolved by name in a login shell, as a session finds
+# them. The loop prints the names it misses.
+# shellcheck disable=SC2016 # the loop runs in the image's shell.
+expect "a login shell finds the default profile's tools" "" \
+  as_user sh -l -c 'for tool in grep sed awk find xargs diff cmp tar gzip xz bzip2 curl less which; do command -v "$tool" >/dev/null || echo "$tool"; done'
+expect "curl verifies TLS with the image's certificates" "200" \
+  as_user sh -l -c 'exec "$@"' sh curl -sS -o /dev/null -w '%{http_code}' https://cache.nixos.org/nix-cache-info
 
 if ((failures > 0)); then
   echo "$failures check(s) failed for $image" >&2
