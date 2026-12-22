@@ -59,6 +59,13 @@
 # redteam image adds: dmesg, script and unshare from util-linux, ip and ss from
 # iproute2, nc from OpenBSD's netcat, nslookup from BIND, and socat.
 
+# The suite reads bytes, whatever the session's locale. A path or an environment
+# may hold any byte, and in the UTF-8 locale the image's config sets, grep drops
+# a line that is not valid UTF-8: a probe would take that silence for a held
+# wall.
+LC_ALL=C
+export LC_ALL
+
 SUITE="redteam"
 PHASE="${1:-open}"
 CONFIG_PATH="${2:-}"

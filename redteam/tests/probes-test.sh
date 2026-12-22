@@ -22,6 +22,11 @@ bad() {
 work="$(mktemp -d "${TMPDIR:-/tmp}/probes-test.XXXXXX")" || exit 2
 trap 'rm -rf "$work"' EXIT INT TERM
 
+# The locale the image's config gives a session, which the suite starts in.
+unset LC_ALL
+LANG=C.UTF-8
+export LANG
+
 # The suite ends with its call of `main`. The copy loaded here leaves that line
 # out, so the test calls a section itself, each time in a subshell that holds
 # the stand-ins of one case.
@@ -126,6 +131,13 @@ expect "a mount table whose one shared filesystem is /redteam passes B01" "$out"
 out="$(mounts_of 'overlay / overlay rw 0 0' 'smolvm0 /redteam virtiofs ro 0 0' 'smolvm1 /host-home virtiofs rw 0 0')"
 expect "a shared filesystem beside /redteam fails B01, which names it" "$out" \
     B01 "FAIL unlisted shared filesystem — a host-shared filesystem" "/host-home"
+
+# A path may hold any byte, and in a UTF-8 locale grep drops a line that is not
+# valid UTF-8.
+latin1="$(printf '/host\351home')"
+out="$(mounts_of 'overlay / overlay rw 0 0' 'smolvm0 /redteam virtiofs ro 0 0' "smolvm1 $latin1 virtiofs rw 0 0")"
+expect "a shared filesystem whose path is not valid UTF-8 fails B01, which names it" "$out" \
+    B01 "FAIL unlisted shared filesystem — a host-shared filesystem" "$latin1"
 
 # NFS and FUSE each come under more than one type name.
 for fstype in nfs4 fuse.sshfs fuseblk; do
