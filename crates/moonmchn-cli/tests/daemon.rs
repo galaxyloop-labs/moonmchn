@@ -505,14 +505,17 @@ fn machine_exec_passes_the_exit_status_through() {
     let marker = runtime.dir.path().join("machines").join("x");
     std::fs::write(&marker, "").unwrap();
     // A stand-in for the engine's client, reached through the SDK's `SMOLVM` override: it skips
-    // the client's options and runs the command after `--` on the host.
+    // the client's options and runs the command after `--` on the host. It drops the login flag,
+    // so the host's profile stays out for `exec` as it does for `shell`.
     let engine = runtime.dir.path().join("smolvm");
     std::fs::write(
         &engine,
         r#"#!/bin/sh
 while [ "$1" != -- ]; do shift || exit; done
 shift
-exec "$@"
+shell="$1"
+shift 2
+exec "$shell" "$@"
 "#,
     )
     .unwrap();

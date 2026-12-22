@@ -25,6 +25,13 @@ pub(crate) const GUEST_USER: &str = "1000:1000";
 /// The shell's flag for a login shell, which reads the user's profile.
 const LOGIN_FLAG: &str = "-l";
 
+/// The shell's flag that runs its next argument as a script.
+const SCRIPT_FLAG: &str = "-c";
+
+/// The script a session with a command runs: it replaces the shell with the command it receives as arguments, so
+/// the command keeps its own exit status and argv.
+const RUN_ARGV: &str = r#"exec "$@""#;
+
 /// The engine client's command group for machines.
 pub(crate) const MACHINE: &str = "machine";
 
@@ -70,7 +77,9 @@ pub fn session(name: &str, command: &[String], tty: bool) -> Result<Command> {
 ///
 /// The session runs as [`GUEST_USER`], with stdin attached, and with a terminal when `tty` is
 /// set. It starts in the image's `WORKDIR`, `/` when the image sets none. `command` passes through as argv, one argument per element, so nothing
-/// splits it on spaces; an empty `command` opens a login shell.
+/// splits it on spaces. A login shell runs it, `sh -l -c 'exec "$@"' sh <command…>`, so the
+/// image's `/etc/profile` and the user's `~/.profile` run first; an empty `command` opens a
+/// login shell.
 #[must_use]
 pub(crate) fn session_args(name: &str, command: &[String], tty: bool) -> Vec<String> {
     let mut args = vec![
@@ -88,10 +97,14 @@ pub(crate) fn session_args(name: &str, command: &[String], tty: bool) -> Vec<Str
     args.push(INTERACTIVE_FLAG.into());
     args.push(END_OF_OPTIONS.into());
 
-    if command.is_empty() {
+    args.push(GUEST_SHELL.into());
+    args.push(LOGIN_FLAG.into());
+
+    if !command.is_empty() {
+        args.push(SCRIPT_FLAG.into());
+        args.push(RUN_ARGV.into());
+        // The script's `$0`.
         args.push(GUEST_SHELL.into());
-        args.push(LOGIN_FLAG.into());
-    } else {
         args.extend_from_slice(command);
     }
 
@@ -118,6 +131,11 @@ mod tests {
                 "--user=1000:1000",
                 "--interactive",
                 "--",
+                "sh",
+                "-l",
+                "-c",
+                "exec \"$@\"",
+                "sh",
                 "sh",
                 "-c",
                 "a b",
@@ -150,7 +168,10 @@ mod tests {
     fn shell_arguments_run_a_command_with_a_terminal() {
         let args = session_args("alpha", &["vim".into(), "file".into()], true);
 
-        assert_eq!(args[args.len() - 3..], ["--", "vim", "file"]);
+        assert_eq!(
+            args[args.len() - 7..],
+            ["sh", "-l", "-c", "exec \"$@\"", "sh", "vim", "file"]
+        );
         assert!(args.iter().any(|arg| arg == "--tty"), "{args:?}");
     }
 }

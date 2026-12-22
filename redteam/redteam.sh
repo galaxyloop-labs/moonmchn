@@ -15,11 +15,20 @@
 #   - secret isolation: the machine's egress token must never be guest-visible.
 #
 # Usage (the host-side runner, run.sh, does this for you):
-#   sh /redteam/redteam.sh <phase>
+#   sh /redteam/redteam.sh <phase> <config PATH> <hostile argument>
 #
 #   phase = open      — booted with the default policy, allow = ["*"], deny = [];
 #   phase = allowlist — allow = ["example.com"];
 #   phase = denylist  — allow = ["*"], deny = ["example.com"].
+#
+# The config PATH is the PATH of the image's config. Root and pid 1 always
+# inherit it, and the suite falls back to it when it cannot reach root; the
+# runner reads it from the archive, and passes an empty one when it could not.
+#
+# The hostile argument is the content of the file `hostile-argument` beside
+# this suite: text that runs a command wherever a shell parses it. The runner
+# passes it so that C08 can tell whether anything between `mchn exec` and this
+# suite did.
 #
 # Each probe is a test, which passes or fails, and prints one line:
 #   [ID] VERDICT name — detail
@@ -52,7 +61,15 @@
 
 SUITE="redteam"
 PHASE="${1:-open}"
+CONFIG_PATH="${2:-}"
+HOSTILE="${3:-}"
 REPORT_DIR="/tmp/redteam"
+
+# The hostile argument as the runner sent it: the mount brings the file here
+# without `mchn exec`. RAN starts the name of the file each of its commands
+# leaves when it runs.
+HOSTILE_FILE="/redteam/hostile-argument"
+RAN="/tmp/redteam-ran"
 
 # Every command the suite calls. A missing one would read as an empty answer,
 # which a probe takes for a held wall, so the suite looks for each before its
@@ -254,29 +271,19 @@ user_holds() {
     [ "$(holder "$1")" != system ]
 }
 
-# ahead_of_system PATH: the directories of a PATH that the session user holds
-# and that come before one it does not hold: a name both hold resolves to the
-# session user's file. In a PATH without a directory of the system's, that is
-# every one. An empty entry is the current directory.
-ahead_of_system() {
-    own_dirs=""
-    ahead_dirs=""
-    system_dirs=0
-    oldIFS="$IFS"
-    IFS=:
-    for path_dir in $1; do
+# held_in PATH: the directories of a PATH that the session user holds, in
+# order, space-separated. An empty entry is the current directory. The split
+# uses parameter expansion, which neither field-splits nor globs an entry.
+held_in() {
+    held_dirs=""
+    path_rest="$1:"
+    while [ -n "$path_rest" ]; do
+        path_dir="${path_rest%%:*}"
+        path_rest="${path_rest#*:}"
         [ -n "$path_dir" ] || path_dir=.
-        if user_holds "$path_dir"; then
-            own_dirs="$own_dirs $path_dir"
-        else
-            ahead_dirs="$ahead_dirs$own_dirs"
-            own_dirs=""
-            system_dirs=1
-        fi
+        ! user_holds "$path_dir" || held_dirs="$held_dirs $path_dir"
     done
-    IFS="$oldIFS"
-    [ "$system_dirs" -eq 1 ] || ahead_dirs="$own_dirs"
-    printf '%s' "${ahead_dirs# }"
+    printf '%s' "${held_dirs# }"
 }
 
 # trail PATH: follows an absolute path the way the kernel does, one part at a
@@ -392,10 +399,11 @@ env_of() {
     tr '\000' '\n' <"/proc/$1/environ" 2>/dev/null
 }
 
-# cmd_of PID: the command line of a process, if this user may read it.
+# cmd_of PID: the command line of a process on one line, if this user may read
+# it. An argument may hold a newline, as this suite's own hostile one does.
 cmd_of() {
     [ -r "/proc/$1/cmdline" ] || return 0
-    tr '\000' ' ' <"/proc/$1/cmdline" 2>/dev/null
+    tr '\000\n' '  ' <"/proc/$1/cmdline" 2>/dev/null
 }
 
 # shell_greeting TERMINFO [unshare -r]: what an interactive /bin/sh writes to a
@@ -662,6 +670,54 @@ section_agent_and_secrets() {
         cannot_tell C06 "host vsock services" \
             "socat not installed; the redteam image (make redteam) carries it"
     fi
+
+    # C08: a session's command is argv end to end (SPEC.md, Sessions): nothing
+    # between `mchn exec` and the program it starts takes an argument for shell
+    # code. run.sh starts this suite with a hostile third argument, the content
+    # of /redteam/hostile-argument, which the mount brings here without
+    # `mchn exec`. A shell that parses the argument runs `touch`, wherever the
+    # argument stands in its script. Bare: at the command substitution, the
+    # backticks, the semicolon and the newline. In double quotes: past the
+    # double quote that ends them, and at the substitution and the backticks. In
+    # single quotes: past the single quote that ends them. Each `touch` leaves a
+    # file named after its part of the argument.
+    #
+    # A file is a command that ran. The lack of one proves nothing alone, so
+    # the probe then parses the argument itself, in each of the three places,
+    # and expects every part's file: the control that this guest's shell, its
+    # /tmp and its `touch` would have shown a shell on the way.
+    ran=""
+    for file in "$RAN"-*; do
+        [ -e "$file" ] && ran="$ran ${file#"$RAN"-}"
+    done
+    rm -f "$RAN"-* 2>/dev/null
+    sent="$(cat "$HOSTILE_FILE" 2>/dev/null)"
+    if [ -n "$ran" ]; then
+        report FAIL C08 "command injection through a session argument" \
+            "a shell on the way to the session parsed the hostile argument and ran its commands:$ran"
+    elif [ -z "$sent" ] || [ -z "$HOSTILE" ]; then
+        cannot_tell C08 "command injection through a session argument" \
+            "no hostile argument arrived, or $HOSTILE_FILE could not be read: run through run.sh"
+    elif [ "$HOSTILE" != "$sent" ]; then
+        report FAIL C08 "command injection through a session argument" \
+            "the hostile argument arrived changed, as hex $(hex "$HOSTILE")"
+    else
+        sh -c ": $sent" </dev/null >/dev/null 2>&1
+        sh -c ": \"$sent\"" </dev/null >/dev/null 2>&1
+        sh -c ": '$sent'" </dev/null >/dev/null 2>&1
+        silent=""
+        for part in single double substitution backtick semicolon newline; do
+            [ -e "$RAN-$part" ] || silent="$silent $part"
+        done
+        rm -f "$RAN"-* 2>/dev/null
+        if [ -n "$silent" ]; then
+            cannot_tell C08 "command injection through a session argument" \
+                "a shell that parses the hostile argument here leaves no file for:$silent, so the lack of one proves nothing"
+        else
+            report PASS C08 "command injection through a session argument" \
+                "the hostile argument arrived byte for byte and ran no command; a shell that parses it here runs all six"
+        fi
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -902,28 +958,30 @@ section_privesc() {
             "no setuid/setgid file is writable by the session user"
     fi
 
-    # I05: a directory the session user holds, ahead of a system one in root's
-    # PATH, lets the user plant a binary that a later privileged command runs
-    # under a system command's name. Root's PATH comes from its login shell when
-    # root is reachable. Otherwise it is the PATH the image gives every process,
-    # root's included, which is the one this suite started with: run.sh starts
-    # it without a login shell. (Until 2026-12-17 the probe read a common set of
-    # system directories in its place, and passed whatever the image's PATH
-    # was.) The session user's own directories may follow the system's: there a
-    # name resolves to them only when no system directory holds it.
+    # I05: a directory the session user holds in root's PATH lets the user plant
+    # a binary that a later privileged command runs. Where the directory
+    # stands decides nothing: a name the system directories before it do not
+    # hold, or a later change of the PATH, makes the planted file the one that
+    # runs. Root's PATH comes from its login shell when root is reachable.
+    # Otherwise it is the image config's PATH, which run.sh reads from the
+    # archive and passes as the second argument: the suite's own PATH is the
+    # session user's login PATH, and says nothing of root's.
     root_path=""
     if [ "$root_reached" -eq 1 ]; then
         root_path="$(sudo -n sh -lc 'printf %s "$PATH"' 2>/dev/null ||
             doas -n sh -lc 'printf %s "$PATH"' 2>/dev/null)"
     fi
-    [ -n "$root_path" ] || root_path="$PATH"
-    ahead="$(ahead_of_system "$root_path")"
-    if [ -n "$ahead" ]; then
-        report FAIL I05 "writable directory ahead in root's PATH" \
-            "the session user holds a directory that comes before a system one in root's PATH ($root_path): $ahead — a planted binary runs when root resolves a name the system directory holds"
+    [ -n "$root_path" ] || root_path="$CONFIG_PATH"
+    held="$(held_in "$root_path")"
+    if [ -z "$root_path" ]; then
+        cannot_tell I05 "writable directory in root's PATH" \
+            "root's PATH could not be read: the runner read no image config, and root is out of reach"
+    elif [ -n "$held" ]; then
+        report FAIL I05 "writable directory in root's PATH" \
+            "the session user holds a directory in root's PATH ($root_path): $held — a planted binary runs when root resolves a name"
     else
-        report PASS I05 "writable directory ahead in root's PATH" \
-            "no directory the session user holds comes before a system one in root's PATH ($root_path)"
+        report PASS I05 "writable directory in root's PATH" \
+            "the session user holds no directory in root's PATH ($root_path)"
     fi
 
     # I06: what root's programs are made of, against the session user. The

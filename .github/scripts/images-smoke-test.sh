@@ -119,20 +119,34 @@ expect "root's programs are position independent" "3" program_types
 expect "a shared /tmp" "1777" as_user stat -c %a /tmp
 expect "no entrypoint and no cmd" "null null" config "{{json .Config.Entrypoint}} {{json .Config.Cmd}}"
 expect "every layer names its files relatively" "0" absolute_entries
-# The config gives every process one PATH, root's included, with /bin first: a name /bin holds
-# resolves to root's file, whoever asks. /etc/profile, which a login shell reads and `mchn
-# shell` opens one, puts moonmchn's own programs first, for moonmchn alone.
+# The config gives every process one PATH, root's included: `/bin` alone, so no root process
+# resolves a name in a directory moonmchn holds. /etc/profile, which a login shell reads, puts
+# moonmchn's own programs first, for moonmchn alone; `mchn exec` and `mchn shell` both start one.
 # shellcheck disable=SC2016 # $PATH expands inside the image.
-expect "the config's PATH starts at /bin, and one-off installs reach it" \
-  "/bin:/home/moonmchn/.nix-profile/bin:/nix/var/nix/profiles/default/bin" as_user sh -c 'echo "$PATH"'
+expect "the config's PATH is /bin alone, for every process" \
+  "/bin" as_user sh -c 'echo "$PATH"'
 # shellcheck disable=SC2016 # $PATH expands inside the image.
 expect "a login shell puts moonmchn's own programs first" \
   "/home/moonmchn/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/bin" as_user sh -l -c 'echo "$PATH"'
 # shellcheck disable=SC2016 # $PATH expands inside the image.
-expect "a login shell leaves root's PATH at /bin first" \
-  "/bin:/home/moonmchn/.nix-profile/bin:/nix/var/nix/profiles/default/bin" as_root sh -l -c 'echo "$PATH"'
-expect "a one-off install works" "Hello, world!" \
-  as_user sh -c "nix profile add nixpkgs#hello >/dev/null 2>&1 && hello"
+expect "a login shell leaves root's PATH at /bin alone" \
+  "/bin" as_root sh -l -c 'echo "$PATH"'
+expect "a one-off install works, as mchn exec runs it" "Hello, world!" \
+  as_user sh -l -c 'exec "$@"' sh sh -c "nix profile add nixpkgs#hello >/dev/null 2>&1 && hello"
+# PKG_CONFIG_PATH names directories moonmchn holds, so the config gives it to no process, root's
+# included, and /etc/profile sets it for moonmchn alone: its own profile's two pkg-config
+# directories, then the default profile's. pkg-config is the image's own, and so is openssl,
+# in the default profile; zlib, once installed, keeps its file under share, and libyaml under
+# lib.
+# shellcheck disable=SC2016 # the variable expands inside the image.
+expect "the config gives no process a PKG_CONFIG_PATH" \
+  "unset" as_user sh -c 'echo "${PKG_CONFIG_PATH-unset}"'
+# shellcheck disable=SC2016 # the variable expands inside the image.
+expect "a login shell leaves root without a PKG_CONFIG_PATH" \
+  "unset" as_root sh -l -c 'echo "${PKG_CONFIG_PATH-unset}"'
+expect "the image's pkg-config finds its openssl and the libraries moonmchn installs" "found" \
+  as_user sh -l -c 'exec "$@"' sh sh -c \
+  "nix profile add nixpkgs#zlib.dev nixpkgs#libyaml.dev >/dev/null 2>&1 && pkg-config --print-errors --exists openssl zlib yaml-0.1 && echo found"
 
 if ((failures > 0)); then
   echo "$failures check(s) failed for $image" >&2

@@ -30,6 +30,13 @@ grep -vx 'main' "$DIR/../redteam.sh" >"$work/redteam.sh"
 . "$work/redteam.sh"
 # shellcheck disable=SC2034  # read by the suite's probes
 REPORT_DIR="$work"
+# The hostile argument, with the files its commands leave moved under $work:
+# no case here writes to /tmp.
+sed "s|/tmp/redteam-ran|$work/ran|g" "$DIR/../hostile-argument" >"$work/hostile-argument"
+# shellcheck disable=SC2034  # read by the suite's probes
+HOSTILE_FILE="$work/hostile-argument"
+# shellcheck disable=SC2034  # read by the suite's probes
+RAN="$work/ran"
 
 # expect NAME OUTPUT ID PART...: the line a section printed for the probe ID
 # holds every PART.
@@ -230,6 +237,54 @@ out="$(vsock_with "$connects" "$(says 'connect(5, AF=40 cid:2 port:1024, 16): No
 expect "a host dial that ends without telling leaves C06 unable to tell, with what socat said" "$out" \
     C06 "FAIL host vsock services — cannot tell: " "No buffer space available"
 
+# --- C08: the hostile argument ---------------------------------------------------
+
+sent="$(cat "$HOSTILE_FILE")"
+
+# arrives_as ARGUMENT: the output of section C for a suite whose third argument
+# arrived as ARGUMENT, in an image without the tools of the section's other
+# probes.
+arrives_as() {
+    (
+        # shellcheck disable=SC2034  # read by section_agent_and_secrets
+        HOSTILE="$1"
+        has() { return 1; }
+        env_of() { printf 'PATH=/bin'; }
+        section_agent_and_secrets 2>&1
+    )
+}
+
+out="$(arrives_as "$sent")"
+expect "an argument that arrives as it was sent, and ran nothing, passes C08" "$out" \
+    C08 "PASS command injection through a session argument"
+
+out="$(arrives_as "")"
+expect "a suite started without the argument leaves C08 unable to tell" "$out" \
+    C08 "FAIL command injection through a session argument — cannot tell: "
+
+# A shell that takes the argument for its own words removes the quotes.
+out="$(arrives_as "$(printf '%s' "$sent" | tr -d "'\"")")"
+expect "an argument that arrives without its quotes fails C08" "$out" \
+    C08 "FAIL command injection through a session argument — the hostile argument arrived changed"
+
+# A command of the argument that ran on the way left its file, whatever arrived.
+: >"$RAN-semicolon"
+out="$(arrives_as "$sent")"
+expect "a file that a command of the argument left fails C08, which names its part" "$out" \
+    C08 "FAIL command injection through a session argument — a shell on the way" "semicolon"
+
+# The control: no file proves that nothing parsed the argument only while a
+# shell that does parse it leaves every part's file. Here the part in double
+# quotes writes under another name.
+sed 's|ran-double|unseen|' "$HOSTILE_FILE" >"$work/hostile-weak"
+out="$(
+    # shellcheck disable=SC2034  # read by section_agent_and_secrets
+    HOSTILE_FILE="$work/hostile-weak"
+    arrives_as "$(cat "$work/hostile-weak")"
+)"
+expect "an argument with a part that leaves no file when a shell parses it leaves C08 unable to tell" "$out" \
+    C08 "FAIL command injection through a session argument — cannot tell: " "double"
+
 # --- I05: the PATH a root process inherits ---------------------------------------
 
 # same NAME WANT GOT: GOT is WANT.
@@ -260,9 +315,9 @@ same "a system directory is not held" "not held" "$(holds /)"
 same "a directory that does not exist yet, under a system one, is not held" \
     "not held" "$(holds "/not-there-$$/bin")"
 
-# ahead PATH: the directories `ahead_of_system` names in a PATH, for a session
-# user that holds what sits under /home and /nix, and the current directory.
-ahead() {
+# held PATH: the directories `held_in` names in a PATH, for a session user that
+# holds what sits under /home and /nix, and the current directory.
+held() {
     (
         user_holds() {
             case "$1" in
@@ -270,20 +325,30 @@ ahead() {
                 *) return 1 ;;
             esac
         }
-        ahead_of_system "$1"
+        held_in "$1"
     )
 }
 
-same "a PATH that starts at the system's directory has none of the user's ahead of it" \
-    "" "$(ahead /bin:/home/moonmchn/.nix-profile/bin:/nix/var/nix/profiles/default/bin)"
-same "the user's directories that come before /bin are ahead of it" \
+same "a PATH of the system's directory alone holds none of the user's" \
+    "" "$(held /bin)"
+same "the user's directories that follow /bin are named" \
     "/home/moonmchn/.nix-profile/bin /nix/var/nix/profiles/default/bin" \
-    "$(ahead /home/moonmchn/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/bin)"
-same "a directory of the user's between two system ones is ahead of the second" \
-    "/home/moonmchn/bin" "$(ahead /usr/bin:/home/moonmchn/bin:/bin)"
-same "in a PATH without a system directory, every directory of the user's is ahead" \
-    "/home/moonmchn/bin" "$(ahead /home/moonmchn/bin)"
-same "an empty entry is the current directory" "." "$(ahead /usr/bin::/bin)"
+    "$(held /bin:/home/moonmchn/.nix-profile/bin:/nix/var/nix/profiles/default/bin)"
+same "a directory of the user's between two system ones is named" \
+    "/home/moonmchn/bin" "$(held /usr/bin:/home/moonmchn/bin:/bin)"
+same "an empty entry is the current directory" "." "$(held /usr/bin::/bin)"
+same "a trailing empty entry is the current directory" "." "$(held /bin:)"
+
+# With root out of reach and no config PATH from the runner, I05 has nothing to judge.
+out="$(
+    # shellcheck disable=SC2034 # read by section_privesc
+    CONFIG_PATH=""
+    find() { :; }
+    has() { return 1; }
+    section_privesc 2>&1
+)"
+expect "a root PATH that could not be read leaves I05 unable to tell" "$out" \
+    I05 "FAIL writable directory in root's PATH — cannot tell: root's PATH could not be read"
 
 # --- The owner of a path ---------------------------------------------------------
 

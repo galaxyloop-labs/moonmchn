@@ -35,6 +35,10 @@ set -u
 SUITE_DIR="$(cd "$(dirname "$0")" && pwd)"
 GUEST_SUITE="$SUITE_DIR/redteam.sh"
 REPORT_DIR="$SUITE_DIR/reports"
+# The argument every phase's suite starts with: text that runs a command
+# wherever a shell parses it. C08 judges, in the guest, whether anything on the
+# way did. Empty when the file is missing, which C08 fails.
+HOSTILE="$(cat "$SUITE_DIR/hostile-argument" 2>/dev/null)"
 
 PHASES="open,allowlist,denylist"
 KEEP=0
@@ -291,6 +295,19 @@ run_phase() {
 
     write_config "$allow" "$deny"
 
+    # The image config's PATH, which root and pid 1 get. A login shell replaces
+    # it for the session user, so the suite cannot read it inside. Empty when
+    # the image is no archive on disk or nothing could be read. The archive may
+    # be anyone's, so its config's name follows `--`. A config that holds more
+    # than one PATH gives them all, joined by colons, which is where the suite
+    # splits: whichever of them the engine gives root, each directory is judged.
+    config_path=""
+    if [ -f "$IMAGE" ]; then
+        config="$(tar -xOf "$IMAGE" manifest.json | jq -r '.[0].Config')"
+        config_path="$(tar -xOf "$IMAGE" -- "$config" |
+            jq -r '[.config.Env[]? | select(startswith("PATH=")) | ltrimstr("PATH=")] | join(":")')"
+    fi
+
     if [ -n "$IMAGE" ]; then
         "$MCHN" start "$name" --image "$IMAGE" >>"$report" 2>&1 ||
             { printf '  %s boot failed — see %s\n' "$NO" "$report"; return 2; }
@@ -306,7 +323,7 @@ run_phase() {
     # printed by the caller from that file.
     rc_file="$RUN_DIR/.rc-$phase"
     {
-        "$MCHN" exec "$name" --no-tty -- sh /redteam/redteam.sh "$phase"
+        "$MCHN" exec "$name" --no-tty -- sh /redteam/redteam.sh "$phase" "$config_path" "$HOSTILE"
         printf '%s\n' "$?" >"$rc_file"
     } >>"$report" 2>&1
     suite_rc="$(cat "$rc_file" 2>/dev/null || printf '1')"

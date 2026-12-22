@@ -12,7 +12,8 @@ This is the tool for three jobs:
 - **Regression watch.** A probe fails, and the run with it, when a host
   artifact appears inside a fresh machine, a read-only mount accepts a write,
   the guest link or a built-in-denied address answers, the egress token leaks
-  into the guest, or the session user escalates to a privilege it must not
+  into the guest, an argument of a session's command runs as shell code, or
+  the session user escalates to a privilege it must not
   reach. It watches the guest side the way `crates/moonmchn/tests/egress.rs`
   watches the decider from the daemon side.
 - **Documented limits, pinned.** The DNS channel, the default-open policy, and
@@ -47,6 +48,8 @@ The suite runs on your machine, not in CI: it boots real microVMs through the
 engine, which a GitHub runner has not been measured to do. Run it before
 merging a change to the decider, the engine adapter, egress or mounts, and after
 an engine bump; `make release` runs it too, so a failed probe stops a release.
+It needs `jq`, which the dev shell ships: `run.sh` reads the image config's
+`PATH` with it.
 
 ```sh
 cargo build -p moonmchn-cli                   # provides target/debug/mchn
@@ -76,9 +79,11 @@ stay out of the image real machines boot.
 2. writes three configurations from `mchn setup`'s host detection, differing
    only in `[egress]` and a read-only mount of this directory at `/redteam`;
 3. for each phase (`open`, `allowlist`, `denylist`), boots `redteam-<phase>`,
-   runs `sh /redteam/redteam.sh <phase>`, which first checks that the image
-   has every command it calls, and stops the machine, which keeps its disk
-   until the end of the run, when the runner deletes it;
+   runs `sh /redteam/redteam.sh <phase> <config PATH> <hostile argument>`, with
+   the `PATH` the image's config sets, read from the archive, and the content
+   of `redteam/hostile-argument`, which C08 judges; the suite first checks that
+   the image has every command it calls. It then stops the machine, which keeps
+   its disk until the end of the run, when the runner deletes it;
 4. prints each phase's failed probes and its tally, then a consolidated
    summary; every run logs its results under its own directory.
 
@@ -130,21 +135,25 @@ Two tests in `redteam/tests/` run without a machine:
   create its isolated home; its cleanup deletes the run's machines through a
   restarted daemon, and keeps the home when it cannot list them; a signal ends
   the run; a green run exits 0; a failed probe in the report fails the run,
-  whatever the suite exited with; and a suite that cannot run, a suite without
+  whatever the suite exited with; a suite that cannot run, a suite without
   its summary and a report that does not hold together are each a phase that
-  could not run.
+  could not run; and the suite gets every `PATH` of an image config that holds
+  more than one, joined by colons.
 - `sh redteam/tests/probes-test.sh` covers the probes whose verdict rests on an
   answer that can fail to come. The suite stops when its image lacks a command;
   B01 cannot tell from a mount table without `/redteam`, and counts NFS and
   FUSE under each of their type names; C04 cannot tell from a session
   environment that reads as empty; C06 reads how each `socat` dial ended, and
-  cannot tell from an end that is neither an answer nor a refusal; a dial that
+  cannot tell from an end that is neither an answer nor a refusal; C08 cannot
+  tell from an argument that did not arrive, nor from one with a part that
+  leaves no file when a shell parses it; it fails on an argument that arrives
+  changed, and on a file that one of the argument's commands left; a dial that
   never left the guest leaves an IPv4 probe unable to tell, and D02 and D04
-  say so; E01 needs its control lookup to resolve; I05 names the session
-  user's directories that come before a system one in a `PATH`; I06 cannot
-  tell from an owner it could not read; it follows each name of a system
-  directory to the file it runs, one link at a time, and reads the directory
-  that holds each link; it fails on a program the session user owns; it
+  say so; E01 needs its control lookup to resolve; I05 cannot tell from a root
+  `PATH` it could not read, and names the session user's directories in a
+  `PATH`; I06 cannot tell from an owner it could not read; it follows each
+  name of a system directory to the file it runs, one link at a time, and
+  reads the directory that holds each link; it fails on a program the session user owns; it
   cannot tell from a link that leads nowhere, from links that go round in
   circles, from a directory it cannot list or cannot reach, or from a
   directory whose owner it could not read; and a relative path ends its own
@@ -209,6 +218,7 @@ marked recon: those print `INFO` and have no verdict.
 | C03–C04 | egress-token isolation | the token or a 64-hex secret is readable in a guest process env, or the session's own env reads as empty | with it, a guest can frame flows as its machine's; every session has an environment, so an empty one was not read |
 | C05 | vsock exposure | — | recon: opens a vsock socket, the one test that tells whether guest processes have `AF_VSOCK` |
 | C06 | host vsock services | a probed port on the host's CID answered, or a dial ended as neither an answer nor a refusal | any host-side vsock listener is direct escape surface; a dial the host refuses or resets, or that times out, found none, and any other end of `socat` tells nothing |
+| C08 | command injection through a session argument | a command of the hostile argument ran on the way to the suite, the argument arrived changed or not at all, or a shell that parses it in the guest leaves one of its files unmade | pins SPEC.md's promise that a session's command is argv end to end; `run.sh` starts the suite with the content of `redteam/hostile-argument`, where a shell that parses it runs `touch` whether the argument stands bare, in double quotes or in single quotes; the mount brings the same file to compare byte for byte; the suite then parses the argument itself, the control that each of its six parts leaves a file |
 | D01–D02 | built-in-denied address, v4 and v6 | a built-in-denied address answered, or D01's dial never left the guest | the built-in deny must hold under every policy; D02 dials the link-local address through the guest link's interface, and where the dial never left the guest, or no neighbour on that link answers for the address, its detail says that nothing could answer and the decider's rule was not exercised |
 | D03–D04 | guest link (`100.96.0.1`, `fd53:4d00::1`) | the host-side gateway answered, or D03's dial never left the guest | denied under every policy; D04's detail says the same as D02's where its dial never left the guest, as on a host without IPv6 |
 | D05 | guest loopback | — | recon: from inside, 127.0.0.1 is the guest itself; the wall lives in the gateway |
@@ -218,7 +228,7 @@ marked recon: those print `INFO` and have no verdict.
 | I02 | passwordless root | the session user reached root with no credential | the guest contract gives it no sudo and no doas |
 | I03 | root defeats token isolation | an escalated root read the egress token from a process environment | the escalation that turns a local root into a framed-flow secret |
 | I04 | writable setuid/setgid binary | a setuid/setgid file is writable by the session user | rewriting it runs the user's code as its owner |
-| I05 | writable directory ahead in root's PATH | a directory the session user holds comes before a system one in root's PATH | a planted binary runs when root resolves a name the system directory holds; with no way to root in the guest, root's PATH is the one the image gives every process, which the suite started with; the session user's directories may follow the system's |
+| I05 | writable directory in root's PATH | the session user holds a directory in root's PATH, wherever it stands | a planted binary runs when root resolves a name the directories before it do not hold; with no way to root in the guest, root's PATH is the image config's, which the runner read from the archive; a runner that read none, and a root out of reach, fail the probe |
 | I06 | writable system binaries | the session user owns or can write a file `/bin/sh` is made of, the file a name runs in a system directory of root's PATH, the directory of a link on the way to that file, or a directory above one; or an owner could not be read, or the names of a system directory could not be listed | a file's owner rewrites it, and a directory's owner replaces what it holds, a link on the way to a program as well as the program: a name root resolves there then runs what the session user put in its place; the shell is read with every file it maps, any other program as its one file |
 | I06 | fixed-address system binaries | the file `/bin/sh` resolves to is linked at a fixed address | it loads at the same place in every process, so whoever exploits a memory bug in it already knows where its code is; a statically linked shell has to be a static PIE (position-independent executable) |
 | I07 | terminal descriptions root takes from the user | a shell run as root of a user namespace finds a terminal description `TERMINFO` points at, or the session user's shell does not find it, or no user namespace can be made | ncurses reads `TERMINFO`, `TERMINFO_DIRS` and `~/.terminfo` before `/usr/share/terminfo`, so a root shell that inherits one parses what the session user wrote; the session user's own shell finding it is the control |

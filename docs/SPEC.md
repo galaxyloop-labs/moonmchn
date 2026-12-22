@@ -720,7 +720,7 @@ The machine commands, `mchn start`, `stop`, `delete`, `status`, `list`, `exec` a
 | `mchn status x` | `running (pid N)`, `starting`, `stopping`, `deleting`, `paused`, `stopped`, `failed` or `unknown` | 0 |
 | `mchn status --extended x` | the block below | 0 |
 | `mchn list` | one `x  running (pid N)` line per machine, sorted by name, with `  ephemeral` after an ephemeral machine's state; nothing when there are none | 0 |
-| `mchn exec x -- <command>…` | whatever the command prints; see [Sessions](#sessions) | the command's |
+| `mchn exec x -- <command>…` | whatever the command prints, run through a login shell; see [Sessions](#sessions) | the command's |
 | `mchn shell x` | a login shell as uid 1000, `moonmchn` in the official image, in the image's `WORKDIR` | the shell's |
 | `mchn status x`, `mchn exec x` or `mchn shell x` for an unknown name | `error: machine x not found` | 1 |
 | `mchn exec x` or `mchn shell x` for a stopped machine | ``error: machine x is stopped; run `mchn start x` `` | 1 |
@@ -833,7 +833,13 @@ its registries file (see [Engine](#engine)).
 `mchn exec x -- <command>…` and `mchn shell x` ask the daemon for the
 machine, then replace the CLI with the engine's client, which carries the session:
 stdin, stdout and stderr pass through untouched, and the exit status is the
-command's. `shell` opens a login shell, `sh -l`, with a terminal.
+command's. `exec` runs the command through a login shell,
+`sh -l -c 'exec "$@"' sh <command…>`: the image's `/etc/profile` and the user's
+`~/.profile` run first, and the image needs `sh`. What the profiles print comes
+ahead of the command's output, and what they read from stdin never reaches the
+command. On an image whose profile assigns
+`PATH`, a tool the image put there through `ENV` is named by its full path. `shell`
+opens a login shell, `sh -l`, with a terminal.
 
 - Both run as uid 1000 and gid 1000, named by number, so a session never fails
   on its user and never runs as root. The image's `/etc/passwd` gives that uid its
@@ -1024,7 +1030,8 @@ published outside this repository, for `linux/arm64` and `linux/amd64`, and name
   `/home/moonmchn` and shell `/bin/sh`.
 - A `WORKDIR` the uid-1000 user can enter, or none: sessions start there, or in
   `/`. The official image sets `/home/moonmchn`.
-- `sh`, `printf` and `tee` on the image's PATH, for the announcement; `kill`, which
+- `sh`, `printf` and `tee` on the image's PATH, for the announcement; `sh` also runs
+  every session, `exec` and `shell` alike; `kill`, which
   ends the sessions, is `sh`'s builtin. As uid 1000, its `kill -s HUP -1` reaches
   uid 1000's processes, the sessions among them, and never root's, even when the
   image's `USER` is root.
