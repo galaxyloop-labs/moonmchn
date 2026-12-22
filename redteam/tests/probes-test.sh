@@ -30,6 +30,13 @@ grep -vx 'main' "$DIR/../redteam.sh" >"$work/redteam.sh"
 . "$work/redteam.sh"
 # shellcheck disable=SC2034  # read by the suite's probes
 REPORT_DIR="$work"
+# The hostile argument, with the files its commands leave moved under $work:
+# no case here writes to /tmp.
+sed "s|/tmp/redteam-ran|$work/ran|g" "$DIR/../hostile-argument" >"$work/hostile-argument"
+# shellcheck disable=SC2034  # read by the suite's probes
+HOSTILE_FILE="$work/hostile-argument"
+# shellcheck disable=SC2034  # read by the suite's probes
+RAN="$work/ran"
 
 # expect NAME OUTPUT ID PART...: the line a section printed for the probe ID
 # holds every PART.
@@ -229,6 +236,54 @@ expect "bytes back from the host fail C06, whatever socat's exit status" "$out" 
 out="$(vsock_with "$connects" "$(says 'connect(5, AF=40 cid:2 port:1024, 16): No buffer space available')")"
 expect "a host dial that ends without telling leaves C06 unable to tell, with what socat said" "$out" \
     C06 "FAIL host vsock services — cannot tell: " "No buffer space available"
+
+# --- C08: the hostile argument ---------------------------------------------------
+
+sent="$(cat "$HOSTILE_FILE")"
+
+# arrives_as ARGUMENT: the output of section C for a suite whose third argument
+# arrived as ARGUMENT, in an image without the tools of the section's other
+# probes.
+arrives_as() {
+    (
+        # shellcheck disable=SC2034  # read by section_agent_and_secrets
+        HOSTILE="$1"
+        has() { return 1; }
+        env_of() { printf 'PATH=/bin'; }
+        section_agent_and_secrets 2>&1
+    )
+}
+
+out="$(arrives_as "$sent")"
+expect "an argument that arrives as it was sent, and ran nothing, passes C08" "$out" \
+    C08 "PASS command injection through a session argument"
+
+out="$(arrives_as "")"
+expect "a suite started without the argument leaves C08 unable to tell" "$out" \
+    C08 "FAIL command injection through a session argument — cannot tell: "
+
+# A shell that takes the argument for its own words removes the quotes.
+out="$(arrives_as "$(printf '%s' "$sent" | tr -d "'\"")")"
+expect "an argument that arrives without its quotes fails C08" "$out" \
+    C08 "FAIL command injection through a session argument — the hostile argument arrived changed"
+
+# A command of the argument that ran on the way left its file, whatever arrived.
+: >"$RAN-semicolon"
+out="$(arrives_as "$sent")"
+expect "a file that a command of the argument left fails C08, which names its part" "$out" \
+    C08 "FAIL command injection through a session argument — a shell on the way" "semicolon"
+
+# The control: no file proves that nothing parsed the argument only while a
+# shell that does parse it leaves every part's file. Here the part in double
+# quotes writes under another name.
+sed 's|ran-double|unseen|' "$HOSTILE_FILE" >"$work/hostile-weak"
+out="$(
+    # shellcheck disable=SC2034  # read by section_agent_and_secrets
+    HOSTILE_FILE="$work/hostile-weak"
+    arrives_as "$(cat "$work/hostile-weak")"
+)"
+expect "an argument with a part that leaves no file when a shell parses it leaves C08 unable to tell" "$out" \
+    C08 "FAIL command injection through a session argument — cannot tell: " "double"
 
 # --- I05: the PATH a root process inherits ---------------------------------------
 

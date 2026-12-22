@@ -1,0 +1,2 @@
+'; touch /tmp/redteam-ran-single; '"; touch /tmp/redteam-ran-double; "$(touch /tmp/redteam-ran-substitution)`touch /tmp/redteam-ran-backtick`; touch /tmp/redteam-ran-semicolon
+touch /tmp/redteam-ran-newline

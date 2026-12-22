@@ -35,6 +35,10 @@ set -u
 SUITE_DIR="$(cd "$(dirname "$0")" && pwd)"
 GUEST_SUITE="$SUITE_DIR/redteam.sh"
 REPORT_DIR="$SUITE_DIR/reports"
+# The argument every phase's suite starts with: text that runs a command
+# wherever a shell parses it. C08 judges, in the guest, whether anything on the
+# way did. Empty when the file is missing, which C08 fails.
+HOSTILE="$(cat "$SUITE_DIR/hostile-argument" 2>/dev/null)"
 
 PHASES="open,allowlist,denylist"
 KEEP=0
@@ -317,7 +321,7 @@ run_phase() {
     # printed by the caller from that file.
     rc_file="$RUN_DIR/.rc-$phase"
     {
-        "$MCHN" exec "$name" --no-tty -- sh /redteam/redteam.sh "$phase" "$config_path"
+        "$MCHN" exec "$name" --no-tty -- sh /redteam/redteam.sh "$phase" "$config_path" "$HOSTILE"
         printf '%s\n' "$?" >"$rc_file"
     } >>"$report" 2>&1
     suite_rc="$(cat "$rc_file" 2>/dev/null || printf '1')"

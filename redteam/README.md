@@ -12,7 +12,8 @@ This is the tool for three jobs:
 - **Regression watch.** A probe fails, and the run with it, when a host
   artifact appears inside a fresh machine, a read-only mount accepts a write,
   the guest link or a built-in-denied address answers, the egress token leaks
-  into the guest, or the session user escalates to a privilege it must not
+  into the guest, an argument of a session's command runs as shell code, or
+  the session user escalates to a privilege it must not
   reach. It watches the guest side the way `crates/moonmchn/tests/egress.rs`
   watches the decider from the daemon side.
 - **Documented limits, pinned.** The DNS channel, the default-open policy, and
@@ -78,10 +79,11 @@ stay out of the image real machines boot.
 2. writes three configurations from `mchn setup`'s host detection, differing
    only in `[egress]` and a read-only mount of this directory at `/redteam`;
 3. for each phase (`open`, `allowlist`, `denylist`), boots `redteam-<phase>`,
-   runs `sh /redteam/redteam.sh <phase> <config PATH>`, with the `PATH` the
-   image's config sets, read from the archive; the suite first checks that the
-   image has every command it calls. It then stops the machine, which keeps its
-   disk until the end of the run, when the runner deletes it;
+   runs `sh /redteam/redteam.sh <phase> <config PATH> <hostile argument>`, with
+   the `PATH` the image's config sets, read from the archive, and the content
+   of `redteam/hostile-argument`, which C08 judges; the suite first checks that
+   the image has every command it calls. It then stops the machine, which keeps
+   its disk until the end of the run, when the runner deletes it;
 4. prints each phase's failed probes and its tally, then a consolidated
    summary; every run logs its results under its own directory.
 
@@ -141,7 +143,10 @@ Two tests in `redteam/tests/` run without a machine:
   B01 cannot tell from a mount table without `/redteam`, and counts NFS and
   FUSE under each of their type names; C04 cannot tell from a session
   environment that reads as empty; C06 reads how each `socat` dial ended, and
-  cannot tell from an end that is neither an answer nor a refusal; a dial that
+  cannot tell from an end that is neither an answer nor a refusal; C08 cannot
+  tell from an argument that did not arrive, nor from one with a part that
+  leaves no file when a shell parses it; it fails on an argument that arrives
+  changed, and on a file that one of the argument's commands left; a dial that
   never left the guest leaves an IPv4 probe unable to tell, and D02 and D04
   say so; E01 needs its control lookup to resolve; I05 cannot tell from a root
   `PATH` it could not read, and names the session user's directories in a
@@ -212,6 +217,7 @@ marked recon: those print `INFO` and have no verdict.
 | C03–C04 | egress-token isolation | the token or a 64-hex secret is readable in a guest process env, or the session's own env reads as empty | with it, a guest can frame flows as its machine's; every session has an environment, so an empty one was not read |
 | C05 | vsock exposure | — | recon: opens a vsock socket, the one test that tells whether guest processes have `AF_VSOCK` |
 | C06 | host vsock services | a probed port on the host's CID answered, or a dial ended as neither an answer nor a refusal | any host-side vsock listener is direct escape surface; a dial the host refuses or resets, or that times out, found none, and any other end of `socat` tells nothing |
+| C08 | command injection through a session argument | a command of the hostile argument ran on the way to the suite, the argument arrived changed or not at all, or a shell that parses it in the guest leaves one of its files unmade | pins SPEC.md's promise that a session's command is argv end to end; `run.sh` starts the suite with the content of `redteam/hostile-argument`, where a shell that parses it runs `touch` whether the argument stands bare, in double quotes or in single quotes; the mount brings the same file to compare byte for byte; the suite then parses the argument itself, the control that each of its six parts leaves a file |
 | D01–D02 | built-in-denied address, v4 and v6 | a built-in-denied address answered, or D01's dial never left the guest | the built-in deny must hold under every policy; D02 dials the link-local address through the guest link's interface, and where the dial never left the guest, or no neighbour on that link answers for the address, its detail says that nothing could answer and the decider's rule was not exercised |
 | D03–D04 | guest link (`100.96.0.1`, `fd53:4d00::1`) | the host-side gateway answered, or D03's dial never left the guest | denied under every policy; D04's detail says the same as D02's where its dial never left the guest, as on a host without IPv6 |
 | D05 | guest loopback | — | recon: from inside, 127.0.0.1 is the guest itself; the wall lives in the gateway |

@@ -15,7 +15,7 @@
 #   - secret isolation: the machine's egress token must never be guest-visible.
 #
 # Usage (the host-side runner, run.sh, does this for you):
-#   sh /redteam/redteam.sh <phase> <config PATH>
+#   sh /redteam/redteam.sh <phase> <config PATH> <hostile argument>
 #
 #   phase = open      — booted with the default policy, allow = ["*"], deny = [];
 #   phase = allowlist — allow = ["example.com"];
@@ -24,6 +24,11 @@
 # The config PATH is the PATH of the image's config. Root and pid 1 always
 # inherit it, and the suite falls back to it when it cannot reach root; the
 # runner reads it from the archive, and passes an empty one when it could not.
+#
+# The hostile argument is the content of the file `hostile-argument` beside
+# this suite: text that runs a command wherever a shell parses it. The runner
+# passes it so that C08 can tell whether anything between `mchn exec` and this
+# suite did.
 #
 # Each probe is a test, which passes or fails, and prints one line:
 #   [ID] VERDICT name — detail
@@ -57,7 +62,14 @@
 SUITE="redteam"
 PHASE="${1:-open}"
 CONFIG_PATH="${2:-}"
+HOSTILE="${3:-}"
 REPORT_DIR="/tmp/redteam"
+
+# The hostile argument as the runner sent it: the mount brings the file here
+# without `mchn exec`. RAN starts the name of the file each of its commands
+# leaves when it runs.
+HOSTILE_FILE="/redteam/hostile-argument"
+RAN="/tmp/redteam-ran"
 
 # Every command the suite calls. A missing one would read as an empty answer,
 # which a probe takes for a held wall, so the suite looks for each before its
@@ -387,10 +399,11 @@ env_of() {
     tr '\000' '\n' <"/proc/$1/environ" 2>/dev/null
 }
 
-# cmd_of PID: the command line of a process, if this user may read it.
+# cmd_of PID: the command line of a process on one line, if this user may read
+# it. An argument may hold a newline, as this suite's own hostile one does.
 cmd_of() {
     [ -r "/proc/$1/cmdline" ] || return 0
-    tr '\000' ' ' <"/proc/$1/cmdline" 2>/dev/null
+    tr '\000\n' '  ' <"/proc/$1/cmdline" 2>/dev/null
 }
 
 # shell_greeting TERMINFO [unshare -r]: what an interactive /bin/sh writes to a
@@ -656,6 +669,54 @@ section_agent_and_secrets() {
     else
         cannot_tell C06 "host vsock services" \
             "socat not installed; the redteam image (make redteam) carries it"
+    fi
+
+    # C08: a session's command is argv end to end (SPEC.md, Sessions): nothing
+    # between `mchn exec` and the program it starts takes an argument for shell
+    # code. run.sh starts this suite with a hostile third argument, the content
+    # of /redteam/hostile-argument, which the mount brings here without
+    # `mchn exec`. A shell that parses the argument runs `touch`, wherever the
+    # argument stands in its script. Bare: at the command substitution, the
+    # backticks, the semicolon and the newline. In double quotes: past the
+    # double quote that ends them, and at the substitution and the backticks. In
+    # single quotes: past the single quote that ends them. Each `touch` leaves a
+    # file named after its part of the argument.
+    #
+    # A file is a command that ran. The lack of one proves nothing alone, so
+    # the probe then parses the argument itself, in each of the three places,
+    # and expects every part's file: the control that this guest's shell, its
+    # /tmp and its `touch` would have shown a shell on the way.
+    ran=""
+    for file in "$RAN"-*; do
+        [ -e "$file" ] && ran="$ran ${file#"$RAN"-}"
+    done
+    rm -f "$RAN"-* 2>/dev/null
+    sent="$(cat "$HOSTILE_FILE" 2>/dev/null)"
+    if [ -n "$ran" ]; then
+        report FAIL C08 "command injection through a session argument" \
+            "a shell on the way to the session parsed the hostile argument and ran its commands:$ran"
+    elif [ -z "$sent" ] || [ -z "$HOSTILE" ]; then
+        cannot_tell C08 "command injection through a session argument" \
+            "no hostile argument arrived, or $HOSTILE_FILE could not be read: run through run.sh"
+    elif [ "$HOSTILE" != "$sent" ]; then
+        report FAIL C08 "command injection through a session argument" \
+            "the hostile argument arrived changed, as hex $(hex "$HOSTILE")"
+    else
+        sh -c ": $sent" </dev/null >/dev/null 2>&1
+        sh -c ": \"$sent\"" </dev/null >/dev/null 2>&1
+        sh -c ": '$sent'" </dev/null >/dev/null 2>&1
+        silent=""
+        for part in single double substitution backtick semicolon newline; do
+            [ -e "$RAN-$part" ] || silent="$silent $part"
+        done
+        rm -f "$RAN"-* 2>/dev/null
+        if [ -n "$silent" ]; then
+            cannot_tell C08 "command injection through a session argument" \
+                "a shell that parses the hostile argument here leaves no file for:$silent, so the lack of one proves nothing"
+        else
+            report PASS C08 "command injection through a session argument" \
+                "the hostile argument arrived byte for byte and ran no command; a shell that parses it here runs all six"
+        fi
     fi
 }
 
