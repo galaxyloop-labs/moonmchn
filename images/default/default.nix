@@ -15,8 +15,9 @@ let
   # so Nix, openssl and git all verify TLS over HTTPS.
   caBundle = "/etc/ssl/certs/ca-bundle.crt";
 
-  # `nix profile add` links its packages here, so they reach `PATH`.
-  profileBin = "${guest.home}/.nix-profile/bin";
+  # `nix profile add` links its packages here: their programs under `bin`, and their pkg-config
+  # files under `lib/pkgconfig` or `share/pkgconfig`, whichever the package uses.
+  userProfile = "${guest.home}/.nix-profile";
 
   # Nix's default profile, where the image links the packages it ships in the store.
   defaultProfile = "/nix/var/nix/profiles/default";
@@ -25,10 +26,15 @@ let
   # process resolves a name in a directory the session user holds. `/etc/profile`, which a login
   # shell reads, puts the session user's two directories first for any user but root, so a
   # package that user installs wins by name. `mchn exec` and `mchn shell` both start a login shell.
+  #
+  # `PKG_CONFIG_PATH` names directories of the session user's too, so the config leaves it out,
+  # and the profile sets it beside `PATH`: the user's own profile first, then the default
+  # profile, which holds openssl's files.
   loginProfile = pkgs.writeText "profile" ''
     if [ "$(/bin/id -u)" -ne 0 ]; then
-      PATH=${profileBin}:${defaultProfile}/bin:/bin
-      export PATH
+      PATH=${userProfile}/bin:${defaultProfile}/bin:/bin
+      PKG_CONFIG_PATH=${userProfile}/lib/pkgconfig:${userProfile}/share/pkgconfig:${defaultProfile}/lib/pkgconfig
+      export PATH PKG_CONFIG_PATH
     fi
   '';
 
@@ -189,8 +195,8 @@ let
     ]
     ++ extraPackages;
     # `/include` and `/lib` bring the openssl.dev headers and its pkg-config files
-    # (found through PKG_CONFIG_PATH below) into the profile, so a guest can build
-    # against openssl.
+    # (found through the `PKG_CONFIG_PATH` of `/etc/profile`) into the profile, so a guest
+    # can build against openssl.
     pathsToLink = [
       "/bin"
       "/include"
@@ -249,7 +255,6 @@ pkgs.dockerTools.buildLayeredImage {
     WorkingDir = guest.workingDir;
     Env = [
       "PATH=/bin"
-      "PKG_CONFIG_PATH=${defaultProfile}/lib/pkgconfig"
       "SSL_CERT_FILE=${caBundle}"
       "NIX_SSL_CERT_FILE=${caBundle}"
       "GIT_SSL_CAINFO=${caBundle}"

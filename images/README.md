@@ -69,6 +69,11 @@ None.
   default profile, `/nix/var/nix/profiles/default`, where Nix and OpenSSL live. `mchn exec` and
   `mchn shell` both start a login shell, so a package `moonmchn` installs wins by name there,
   even over a command of `/bin`. A root process names `nix` and `openssl` by their full path.
+- A `PKG_CONFIG_PATH` for the session user alone, which `/etc/profile` sets beside `PATH`: its
+  own profile's `lib/pkgconfig` and `share/pkgconfig`, then the default profile's
+  `lib/pkgconfig`, where OpenSSL keeps its files. With `pkg-config` installed, a build finds
+  OpenSSL and any library `moonmchn` installs with its development files, such as
+  `nixpkgs#libyaml.dev`. The config sets none, so root has none.
 - Single-user Nix owned by `moonmchn`, with `nix-command` and `flakes` on, and `nixpkgs`
   pinned to the image's own revision. A one-off install inside a machine:
 
@@ -119,8 +124,9 @@ image; no person does.
   files as regular files (the engine reads them from outside the guest's root), the store's
   owner, a system that is root's with no link into the store, whose programs name no store
   path and are position independent, the `PATH` of the config and of a login shell, a one-off
-  `nix profile add nixpkgs#hello`, and no layer entry whose path starts with `/` (the engine
-  skips those when it pulls from a registry).
+  `nix profile add nixpkgs#hello`, a `PKG_CONFIG_PATH` that the config and root's login shell
+  lack and through which `pkg-config` finds OpenSSL and two installed libraries, and no layer
+  entry whose path starts with `/` (the engine skips those when it pulls from a registry).
 - **Unchanged images stay put:** an image whose platforms' configs equal those the moving tag
   holds is not republished, so the bump republishes only what moved.
 - **Order:** each platform's manifest is pushed under `<tag>-<arch>`, a manifest list joins them
