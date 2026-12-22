@@ -259,4 +259,23 @@ else
 fi
 : >"$work/redteam/redteam.sh"
 
+# An image config may hold more than one PATH. The suite splits what it is
+# handed at colons alone, so the runner joins the values with one: whichever of
+# them the engine gives root, I05 judges each of its directories. Handed over a
+# line apart, the directories on each side of the line end would read as one
+# path that does not exist.
+mkdir "$work/image"
+printf '[{"Config":"config.json"}]' >"$work/image/manifest.json"
+printf '{"config":{"Env":["PATH=/bin","HOME=/root","PATH=/home/moonmchn/bin:/usr/bin"]}}' \
+    >"$work/image/config.json"
+tar -cf "$work/two-paths.tar" -C "$work/image" manifest.json config.json
+: >"$work/calls"
+out="$(TMPDIR="$work" sh "$work/redteam/run.sh" --mchn "$work/mchn" --image "$work/two-paths.tar" --phases open 2>&1)"
+if grep -q '^exec .*/redteam/redteam\.sh open /bin:/home/moonmchn/bin:/usr/bin ' "$work/calls"; then
+    ok "the suite gets every PATH of an image config, joined by colons"
+else
+    bad "expected /bin:/home/moonmchn/bin:/usr/bin as the suite's second argument" "$(grep -A1 '^exec ' "$work/calls")
+$out"
+fi
+
 [ "$fails" -eq 0 ]

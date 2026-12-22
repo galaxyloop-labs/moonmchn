@@ -135,9 +135,10 @@ Two tests in `redteam/tests/` run without a machine:
   create its isolated home; its cleanup deletes the run's machines through a
   restarted daemon, and keeps the home when it cannot list them; a signal ends
   the run; a green run exits 0; a failed probe in the report fails the run,
-  whatever the suite exited with; and a suite that cannot run, a suite without
+  whatever the suite exited with; a suite that cannot run, a suite without
   its summary and a report that does not hold together are each a phase that
-  could not run.
+  could not run; and the suite gets every `PATH` of an image config that holds
+  more than one, joined by colons.
 - `sh redteam/tests/probes-test.sh` covers the probes whose verdict rests on an
   answer that can fail to come. The suite stops when its image lacks a command;
   B01 cannot tell from a mount table without `/redteam`, and counts NFS and

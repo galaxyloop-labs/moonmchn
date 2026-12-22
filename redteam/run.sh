@@ -298,12 +298,14 @@ run_phase() {
     # The image config's PATH, which root and pid 1 get. A login shell replaces
     # it for the session user, so the suite cannot read it inside. Empty when
     # the image is no archive on disk or nothing could be read. The archive may
-    # be anyone's, so its config's name follows `--`.
+    # be anyone's, so its config's name follows `--`. A config that holds more
+    # than one PATH gives them all, joined by colons, which is where the suite
+    # splits: whichever of them the engine gives root, each directory is judged.
     config_path=""
     if [ -f "$IMAGE" ]; then
         config="$(tar -xOf "$IMAGE" manifest.json | jq -r '.[0].Config')"
         config_path="$(tar -xOf "$IMAGE" -- "$config" |
-            jq -r '.config.Env[]? | select(startswith("PATH="))' | cut -d= -f2-)"
+            jq -r '[.config.Env[]? | select(startswith("PATH=")) | ltrimstr("PATH=")] | join(":")')"
     fi
 
     if [ -n "$IMAGE" ]; then
