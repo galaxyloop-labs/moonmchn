@@ -184,19 +184,21 @@ let
     }
   );
 
-  # The packages the session user runs from the store it owns: Nix, openssl, and whatever an
-  # image built from this one stacks on top.
+  # The packages the session user runs from the store it owns: Nix, openssl, pkg-config, and
+  # whatever an image built from this one stacks on top.
   profile = pkgs.buildEnv {
     name = "moonmchn-default-profile";
     paths = [
       pkgs.nix
       pkgs.openssl
       pkgs.openssl.dev
+      pkgs.pkg-config
     ]
     ++ extraPackages;
-    # `/include` and `/lib` bring the openssl.dev headers and its pkg-config files
-    # (found through the `PKG_CONFIG_PATH` of `/etc/profile`) into the profile, so a guest
-    # can build against openssl.
+    # `/include` and `/lib` bring the openssl.dev headers and its pkg-config files into the
+    # profile. pkg-config finds those files, and the ones of a library the session user
+    # installs, through the `PKG_CONFIG_PATH` of `/etc/profile`, so a guest can build against
+    # openssl with nothing to install first.
     pathsToLink = [
       "/bin"
       "/include"

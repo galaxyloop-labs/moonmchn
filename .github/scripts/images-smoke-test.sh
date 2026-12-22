@@ -135,17 +135,18 @@ expect "a one-off install works, as mchn exec runs it" "Hello, world!" \
   as_user sh -l -c 'exec "$@"' sh sh -c "nix profile add nixpkgs#hello >/dev/null 2>&1 && hello"
 # PKG_CONFIG_PATH names directories moonmchn holds, so the config gives it to no process, root's
 # included, and /etc/profile sets it for moonmchn alone: its own profile's two pkg-config
-# directories, then the default profile's. openssl is the image's, there; zlib keeps its file
-# under share, and libyaml under lib.
+# directories, then the default profile's. pkg-config is the image's own, and so is openssl,
+# in the default profile; zlib, once installed, keeps its file under share, and libyaml under
+# lib.
 # shellcheck disable=SC2016 # the variable expands inside the image.
 expect "the config gives no process a PKG_CONFIG_PATH" \
   "unset" as_user sh -c 'echo "${PKG_CONFIG_PATH-unset}"'
 # shellcheck disable=SC2016 # the variable expands inside the image.
 expect "a login shell leaves root without a PKG_CONFIG_PATH" \
   "unset" as_root sh -l -c 'echo "${PKG_CONFIG_PATH-unset}"'
-expect "pkg-config finds the image's openssl and the libraries moonmchn installs" "found" \
+expect "the image's pkg-config finds its openssl and the libraries moonmchn installs" "found" \
   as_user sh -l -c 'exec "$@"' sh sh -c \
-  "nix profile add nixpkgs#pkg-config nixpkgs#zlib.dev nixpkgs#libyaml.dev >/dev/null 2>&1 && pkg-config --print-errors --exists openssl zlib yaml-0.1 && echo found"
+  "nix profile add nixpkgs#zlib.dev nixpkgs#libyaml.dev >/dev/null 2>&1 && pkg-config --print-errors --exists openssl zlib yaml-0.1 && echo found"
 
 if ((failures > 0)); then
   echo "$failures check(s) failed for $image" >&2
