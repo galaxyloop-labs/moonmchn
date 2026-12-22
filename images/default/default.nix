@@ -12,7 +12,7 @@
 }:
 let
   # The image's copy of the CA bundle `cacert` ships, pointed at by the SSL_CERT_FILE family
-  # so Nix, openssl and git all verify TLS over HTTPS.
+  # so Nix, openssl, curl and git all verify TLS over HTTPS.
   caBundle = "/etc/ssl/certs/ca-bundle.crt";
 
   # `nix profile add` links its packages here: their programs under `bin`, and their pkg-config
@@ -36,7 +36,7 @@ let
   # The guest contract's shared temporary directory.
   temporaryDirectory = "/tmp";
 
-  # The one time zone that works: the image ships no zone files.
+  # A time zone every program knows with no zone file, since the image ships none.
   timeZone = "UTC";
 
   # The image's config gives every process `/bin` alone for `PATH`, root's included, so no root

@@ -75,8 +75,9 @@ None.
   full path.
 - The environment a login would give, since no login program runs before a session:
   - `LANG=C.UTF-8`, `SHELL=/bin/sh`, `TMPDIR=/tmp` and `TZ=UTC` in the config, for every
-    process. `/bin/sh` and `/tmp` are root's and the other two name no file, so root is safe
-    with all four.
+    process. None sends root to a file it would not use without them: `/bin/sh` is the shell
+    of its account, `/tmp` is where programs go with no `TMPDIR`, and the other two name no
+    file.
   - `USER` and `LOGNAME`, from `id`, and the prompt, `moonmchn@<machine>:~$`, in
     `/etc/profile`. A shell started inside the session shows a prompt of its own.
 - The search paths of a build, for the session user alone, which `/etc/profile` sets beside
@@ -86,14 +87,17 @@ None.
     then finds OpenSSL and any library `moonmchn` installs with its development files, such as
     `nixpkgs#libyaml.dev`.
   - `C_INCLUDE_PATH` and `CPLUS_INCLUDE_PATH`: the `include` of its own profile, then of the
-    default one. `LIBRARY_PATH`: its own profile's `lib`. A build that never asks `pkg-config`
-    finds the libraries `moonmchn` installs through them.
+    default one. `LIBRARY_PATH`: its own profile's `lib`. Through them a build that never asks
+    `pkg-config` finds a library and its headers, which `moonmchn` installs by two names:
+    `nix profile add nixpkgs#zlib nixpkgs#zlib.dev`. The image's own OpenSSL links through
+    `pkg-config` alone.
 - The limits of that environment:
   - The tools from Nix read text as UTF-8. In a file of another encoding, such as Latin-1,
     `grep` prints `binary file matches` in place of the line; `grep -a`, or `LC_ALL=C` on the
     command, reads bytes.
-  - UTC is the one `TZ` that works, since the image holds no zone files: `TZ=Europe/Rome` prints
-    UTC time, which the tools from Nix label `Europe`.
+  - A zone's name in `TZ` needs zone files, and the image holds none: `TZ=Europe/Rome` prints UTC
+    time, which the tools from Nix label `Europe`. A rule needs none:
+    `TZ=CET-1CEST,M3.5.0,M10.5.0/3` is Rome's time.
   - `nix shell` opens `sh`, the shell `SHELL` names: bash in POSIX mode, which reads no
     `~/.bashrc`. `nix shell <package> --command bash` opens one that does.
   - No `LD_LIBRARY_PATH`: it changes the libraries of every program, and one library from
