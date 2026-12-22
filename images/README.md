@@ -67,16 +67,41 @@ None.
   them. Anything else, such as git, an editor or a compiler, is one `nix profile add` away.
 - A `PATH` of `/bin` alone for every process, root's included, so no root process resolves a
   name in a directory the session user holds. A login shell reads `/etc/profile`, which puts
-  the session user's two directories first for any user but root: its own profile, and Nix's
-  default profile, `/nix/var/nix/profiles/default`, where Nix, OpenSSL and `pkg-config` live.
-  `mchn exec` and `mchn shell` both start a login shell, so a package `moonmchn` installs wins
-  by name there, even over a command of `/bin`. A root process names `nix`, `openssl` and
-  `pkg-config` by their full path.
-- A `PKG_CONFIG_PATH` for the session user alone, which `/etc/profile` sets beside `PATH`: its
-  own profile's `lib/pkgconfig` and `share/pkgconfig`, then the default profile's
-  `lib/pkgconfig`, where OpenSSL keeps its files. The image's `pkg-config` then finds OpenSSL
-  and any library `moonmchn` installs with its development files, such as
-  `nixpkgs#libyaml.dev`. The config sets none, so root has none.
+  the session user's three directories first for any user but root: `~/.local/bin`, where
+  `pip --user`, `uv` and native installers put programs; its own profile; and Nix's default
+  profile, `/nix/var/nix/profiles/default`, where Nix and the tools above live. `mchn exec` and
+  `mchn shell` both start a login shell, so a program `moonmchn` installs wins by name there,
+  even over a command of `/bin`. A root process names a program of the default profile by its
+  full path.
+- The environment a login would give, since no login program runs before a session:
+  - `LANG=C.UTF-8`, `SHELL=/bin/sh`, `TMPDIR=/tmp` and `TZ=UTC` in the config, for every
+    process. `/bin/sh` and `/tmp` are root's and the other two name no file, so root is safe
+    with all four.
+  - `USER` and `LOGNAME`, from `id`, and the prompt, `moonmchn@<machine>:~$`, in
+    `/etc/profile`. A shell started inside the session shows a prompt of its own.
+- The search paths of a build, for the session user alone, which `/etc/profile` sets beside
+  `PATH`. The config sets none, so root has none.
+  - `PKG_CONFIG_PATH`: its own profile's `lib/pkgconfig` and `share/pkgconfig`, then the
+    default profile's `lib/pkgconfig`, where OpenSSL keeps its files. The image's `pkg-config`
+    then finds OpenSSL and any library `moonmchn` installs with its development files, such as
+    `nixpkgs#libyaml.dev`.
+  - `C_INCLUDE_PATH` and `CPLUS_INCLUDE_PATH`: the `include` of its own profile, then of the
+    default one. `LIBRARY_PATH`: its own profile's `lib`. A build that never asks `pkg-config`
+    finds the libraries `moonmchn` installs through them.
+- The limits of that environment:
+  - The tools from Nix read text as UTF-8. In a file of another encoding, such as Latin-1,
+    `grep` prints `binary file matches` in place of the line; `grep -a`, or `LC_ALL=C` on the
+    command, reads bytes.
+  - UTC is the one `TZ` that works, since the image holds no zone files: `TZ=Europe/Rome` prints
+    UTC time, which the tools from Nix label `Europe`.
+  - `nix shell` opens `sh`, the shell `SHELL` names: bash in POSIX mode, which reads no
+    `~/.bashrc`. `nix shell <package> --command bash` opens one that does.
+  - No `LD_LIBRARY_PATH`: it changes the libraries of every program, and one library from
+    another nixpkgs release keeps `curl` and `nix` from starting. A program that looks a library
+    up by name, as Python's `ctypes` does, takes it for one command:
+    `LD_LIBRARY_PATH=~/.nix-profile/lib python3 app.py`.
+- A machine that exists keeps its image. A newer one takes `mchn delete`, which discards the
+  machine's disk, and a new `mchn start`.
 - Single-user Nix owned by `moonmchn`, with `nix-command` and `flakes` on, and `nixpkgs`
   pinned to the image's own revision. A one-off install inside a machine:
 
@@ -127,11 +152,12 @@ image; no person does.
 - **Smoke test** (`.github/scripts/images-smoke-test.sh`): the guest contract, the account
   files as regular files (the engine reads them from outside the guest's root), the store's
   owner, a system that is root's with no link into the store, whose programs name no store
-  path and are position independent, the `PATH` of the config and of a login shell, the default
-  profile's tools, a `curl` that verifies TLS, a one-off `nix profile add nixpkgs#hello`, a
-  `PKG_CONFIG_PATH` that the config and root's login shell lack and through which the image's
-  `pkg-config` finds OpenSSL and two installed libraries, and no layer entry whose path starts
-  with `/` (the engine skips those when it pulls from a registry).
+  path and are position independent, the `PATH` of the config and of a login shell, the rest of
+  the login environment and what root gets of it, the default profile's tools, which read UTF-8,
+  a `curl` that verifies TLS, a one-off `nix profile add nixpkgs#hello`, a `PKG_CONFIG_PATH`
+  that the config and root's login shell lack and through which the image's `pkg-config` finds
+  OpenSSL and two installed libraries, and no layer entry whose path starts with `/` (the engine
+  skips those when it pulls from a registry).
 - **Unchanged images stay put:** an image whose platforms' configs equal those the moving tag
   holds is not republished, so the bump republishes only what moved.
 - **Order:** each platform's manifest is pushed under `<tag>-<arch>`, a manifest list joins them

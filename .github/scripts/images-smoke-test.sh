@@ -127,7 +127,8 @@ expect "the config's PATH is /bin alone, for every process" \
   "/bin" as_user sh -c 'echo "$PATH"'
 # shellcheck disable=SC2016 # $PATH expands inside the image.
 expect "a login shell puts moonmchn's own programs first" \
-  "/home/moonmchn/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/bin" as_user sh -l -c 'echo "$PATH"'
+  "/home/moonmchn/.local/bin:/home/moonmchn/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/bin" \
+  as_user sh -l -c 'echo "$PATH"'
 # shellcheck disable=SC2016 # $PATH expands inside the image.
 expect "a login shell leaves root's PATH at /bin alone" \
   "/bin" as_root sh -l -c 'echo "$PATH"'
@@ -154,6 +155,28 @@ expect "a login shell finds the default profile's tools" "" \
   as_user sh -l -c 'for tool in grep sed awk find xargs diff cmp tar gzip xz bzip2 curl less which; do command -v "$tool" >/dev/null || echo "$tool"; done'
 expect "curl verifies TLS with the image's certificates" "200" \
   as_user sh -l -c 'exec "$@"' sh curl -sS -o /dev/null -w '%{http_code}' https://cache.nixos.org/nix-cache-info
+# The config's LANG makes the tools Nix builds against glibc read text as UTF-8: gawk counts `è`,
+# two bytes, as one character.
+expect "the tools from Nix read UTF-8" "1" \
+  as_user sh -l -c 'exec "$@"' sh awk 'BEGIN { print length("è") }'
+# No login program runs before a session, so the config says what one would, to every process.
+# printenv reads the environment itself: the shell fills in a SHELL of its own when it has none.
+expect "the config names the shell, the temporary directory and the time zone" $'/bin/sh\n/tmp\nUTC' \
+  as_root printenv SHELL TMPDIR TZ
+expect "a login shell names its user" $'moonmchn\nmoonmchn' as_user sh -l -c 'printenv USER LOGNAME'
+expect "root's login shell names root" $'root\nroot' as_root sh -l -c 'printenv USER LOGNAME'
+# The compiler's search paths name directories moonmchn holds, as PKG_CONFIG_PATH does, so
+# /etc/profile sets them for moonmchn alone.
+expect "a login shell gives moonmchn the compiler's search paths" \
+  $'/home/moonmchn/.nix-profile/include:/nix/var/nix/profiles/default/include\n/home/moonmchn/.nix-profile/include:/nix/var/nix/profiles/default/include\n/home/moonmchn/.nix-profile/lib' \
+  as_user sh -l -c 'printenv C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH'
+expect "a login shell leaves root without them" "" \
+  as_root sh -l -c 'printenv C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH'
+# /etc/profile sets the prompt of an interactive shell. `-i` makes one with no terminal, and
+# says so on stderr.
+# shellcheck disable=SC2016 # $PS1 expands inside the image.
+expect "an interactive login shell's prompt names the user, the machine and the directory" '\u@\h:\w\$ ' \
+  as_user sh -c 'sh -l -i -c "echo \"\$PS1\"" 2>/dev/null'
 
 if ((failures > 0)); then
   echo "$failures check(s) failed for $image" >&2

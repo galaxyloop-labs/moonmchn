@@ -22,20 +22,53 @@ let
   # Nix's default profile, where the image links the packages it ships in the store.
   defaultProfile = "/nix/var/nix/profiles/default";
 
+  # Where `pip --user`, `uv` and native installers put the programs they install.
+  localBin = "${guest.home}/.local/bin";
+
+  # An interactive login shell's prompt, in bash's escapes: the user, the machine, the directory,
+  # and `$`, or `#` for root.
+  prompt = "\\u@\\h:\\w\\$ ";
+
+  # With no locale named, the tools Nix builds against glibc read text as bytes and cut a UTF-8
+  # character in half. This is the one UTF-8 locale the image holds.
+  locale = "C.UTF-8";
+
+  # The guest contract's shared temporary directory.
+  temporaryDirectory = "/tmp";
+
+  # The one time zone that works: the image ships no zone files.
+  timeZone = "UTC";
+
   # The image's config gives every process `/bin` alone for `PATH`, root's included, so no root
   # process resolves a name in a directory the session user holds. `/etc/profile`, which a login
-  # shell reads, puts the session user's two directories first for any user but root, so a
-  # package that user installs wins by name. `mchn exec` and `mchn shell` both start a login shell.
+  # shell reads, puts the session user's three directories first for any user but root, so a
+  # program that user installs wins by name. `mchn exec` and `mchn shell` both start a login shell.
   #
-  # `PKG_CONFIG_PATH` names directories of the session user's too, so the config leaves it out,
-  # and the profile sets it beside `PATH`: the user's own profile first, then the default
-  # profile, which holds openssl's files.
+  # The other search paths name directories of the session user's too, so the config leaves them
+  # out, and the profile sets them beside `PATH`, the user's own profile ahead of the default one:
+  # - `PKG_CONFIG_PATH`, where the default profile holds openssl's files;
+  # - `C_INCLUDE_PATH`, `CPLUS_INCLUDE_PATH` and `LIBRARY_PATH`, for a build that never asks
+  #   pkg-config. `LIBRARY_PATH` names the user's profile alone, since the default profile's
+  #   `lib` holds no library.
+  #
+  # `USER` and `LOGNAME` differ per user, so the config cannot hold them, and no login program
+  # runs before a session to set them: `id` names the user. The prompt stays unexported, so it
+  # reaches the login shell alone.
   loginProfile = pkgs.writeText "profile" ''
+    USER=$(/bin/id -un)
+    LOGNAME=$USER
+    export USER LOGNAME
     if [ "$(/bin/id -u)" -ne 0 ]; then
-      PATH=${userProfile}/bin:${defaultProfile}/bin:/bin
+      PATH=${localBin}:${userProfile}/bin:${defaultProfile}/bin:/bin
       PKG_CONFIG_PATH=${userProfile}/lib/pkgconfig:${userProfile}/share/pkgconfig:${defaultProfile}/lib/pkgconfig
-      export PATH PKG_CONFIG_PATH
+      C_INCLUDE_PATH=${userProfile}/include:${defaultProfile}/include
+      CPLUS_INCLUDE_PATH=$C_INCLUDE_PATH
+      LIBRARY_PATH=${userProfile}/lib
+      export PATH PKG_CONFIG_PATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH
     fi
+    case $- in
+      *i*) PS1='${prompt}' ;;
+    esac
   '';
 
   # The binary cache one-off installs substitute from, and its public key.
@@ -269,8 +302,14 @@ pkgs.dockerTools.buildLayeredImage {
   config = {
     User = guest.user;
     WorkingDir = guest.workingDir;
+    # Every process gets these, root's and pid 1 included, so each value names a file of root's
+    # or none.
     Env = [
       "PATH=/bin"
+      "LANG=${locale}"
+      "SHELL=${guest.shell}"
+      "TMPDIR=${temporaryDirectory}"
+      "TZ=${timeZone}"
       "SSL_CERT_FILE=${caBundle}"
       "NIX_SSL_CERT_FILE=${caBundle}"
       "GIT_SSL_CAINFO=${caBundle}"

@@ -47,6 +47,7 @@ in
     uid
     gid
     home
+    shell
     workingDir
     ;
 
