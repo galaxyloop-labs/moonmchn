@@ -190,7 +190,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -856,7 +856,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1007,7 +1007,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1179,9 +1179,9 @@ checksum = "f9395f0f0eee849a9b707b2f06bb92a6a422090e2123bb2ef8e87a0e61892a8e"
 
 [[package]]
 name = "smol-cloud"
-version = "1.40.5"
+version = "1.45.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "163806dec0a7740f85d72d3c557f0c31000e12cd181b257be13ad15a186e977f"
+checksum = "f97ca969320b5ec3e733764f7777f4553faee8e72f3121b767b1b9c2fb1c4fa0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -1195,9 +1195,9 @@ dependencies = [
 
 [[package]]
 name = "smolmachines"
-version = "1.40.5"
+version = "1.45.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78c174f190e40056c7cf9952b345a362aad084556f5aaec6b024d2256046f4e5"
+checksum = "7c442182afd3f2b8f838c0098eef7461308edd87c801335100498051d1c58bf4"
 dependencies = [
  "flate2",
  "futures-util",
@@ -1228,7 +1228,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1320,7 +1320,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2192,7 +2192,7 @@ dependencies = [
  "memchr",
  "nix",
  "typed-path",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
