@@ -71,6 +71,7 @@
               cc = "${musl.cc}/bin/${musl.cc.targetPrefix}cc";
               toolchain = pkgs.rust-bin.fromRustupToolchain {
                 channel = rustVersion;
+                profile = "minimal";
                 targets = [ triple ];
               };
             in
@@ -123,6 +124,7 @@
           packages = [
             (pkgs.rust-bin.fromRustupToolchain {
               channel = rustVersion;
+              profile = "minimal";
               components = [
                 "rust-src"
                 "rust-analyzer"
